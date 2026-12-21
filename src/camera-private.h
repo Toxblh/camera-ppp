@@ -59,7 +59,7 @@ struct _PppCamera {
 	int steadiness;
 	PppQuick quick; gpointer quick_data;
 	/* GL */
-	guint hist[2], hfb[2]; int hw, hh, hnow, hrot; float hzoom; guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
+	guint hist[2], hfb[2], ntex, nfb, clean; int hw, hh, hnow, hrot; float hzoom; guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
 };
 
 

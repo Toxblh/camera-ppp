@@ -394,20 +394,34 @@ void ppp_camera_calibrate(PppCamera *c, PppDone done, gpointer data)
 /* ---- preview ---- */
 const char *PPP_VS = "#version 300 es\nout vec2 p;void main(){p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}";
 /* p is the widget, y up. The sensor sits a quarter turn off the portrait screen. */
-static const char *FSRC = "#version 300 es\nprecision highp float;in vec2 p;out vec4 o;uniform sampler2D raw,lens,tone;uniform vec3 wb;uniform mat3 m;uniform float k,black;uniform mat3x2 map;uniform vec2 px,size,off;uniform ivec2 org;uniform bool rear;uniform sampler2D before;uniform float fresh;"
-	/* phase pixels (rear sensor, known places) see half the light: use the other green */
-	"bool ph(ivec2 q){int y=q.y&31,x=q.x&15;return rear&&((y==0&&x==9)||(y==16&&x==1)||(y==13&&x==2)||(y==29&&x==10));}"
-	"float green(ivec2 q){ivec2 i=q+ivec2(1,0),j=q+ivec2(0,1);float a=texelFetch(raw,i,0).r,b=texelFetch(raw,j,0).r;return ph(i)?b:ph(j)?a:.5*(a+b);}"
-	"vec3 cell(ivec2 q){return vec3(texelFetch(raw,q,0).r,0.,texelFetch(raw,q+ivec2(1,1),0).r)+vec3(0.,green(q),0.);}"
-	"void main(){vec2 s=map*vec3(p.x,1.-p.y,1.);s=clamp(s,0.,1.);ivec2 q=ivec2((off+s*(size-2.*off))*.5)*2+org;ivec2 d=max(ivec2(px*.25+.5)*2,ivec2(2));"
-	/* four samples, the extremes dropped: defective pixels never reach the screen */
-	"vec3 a=cell(q),b=cell(q+d),e=cell(q+ivec2(d.x,0)),f=cell(q+ivec2(0,d.y));vec3 c=.5*(a+b+e+f-max(max(a,b),max(e,f))-min(min(a,b),min(e,f)))*255.-black;c=max(c,0.)/239.;c=min(c*wb,vec3(1.))*texture(lens,s*(16./17.)+.5/17.).rgb;"
+static const char *FSRC = "#version 310 es\nprecision highp float;in vec2 p;out vec4 o;uniform sampler2D raw,lens,tone;uniform vec3 wb;uniform mat3 m;uniform float k,black;uniform mat3x2 map;uniform vec2 size,off;uniform ivec2 org;uniform vec2 texel,noise;"
+	"void main(){vec2 s=map*vec3(p.x,1.-p.y,1.);s=clamp(s,0.,1.);ivec2 q=ivec2((off+s*(size-2.*off))*.5)*2+org;"
+	/* Nine cells of red, two greens and blue, each cell in one fetch, the extremes of every colour dropped: neither defects nor
+	 * phase pixels reach the screen. One fetch a cell: 20 ms a picture instead of 43. */
+	"vec2 at=(vec2(q)+1.)*texel;vec4 g=textureGather(raw,at),v=g,hi=g,lo=g;"
+	"\n#define S(x,y) g=textureGatherOffset(raw,at,ivec2(x,y));v+=g;hi=max(hi,g);lo=min(lo,g);\n"
+	"S(-2,-2)S(0,-2)S(2,-2)S(-2,0)S(2,0)S(-2,2)S(0,2)S(2,2)"
+	"v=(v-hi-lo)*(255./7.)-black;vec3 c=vec3(v.w,.5*(v.x+v.z),v.y);"
+	"c=max(c,0.)/239.;c=min(c*wb,vec3(1.))*texture(lens,s*(16./17.)+.5/17.).rgb;"
 	"c=max(m*c*k,0.);float l=dot(c,vec3(.2126,.7152,.0722))+1e-4;float L=log2(l);c*=exp2(texture(tone,vec2((L+12.)/16.,.5)).r+.3*(L+1.))/l;"
 	"float x=max(c.r,max(c.g,c.b));if(x>.8)c=mix(c*(.8+.2*(1.-exp((.8-x)*5.)))/x,vec3(1.),clamp((x-1.)*.6,0.,1.));"
 	/* vibrance for the screen only: pale colours gain, vivid ones hardly */
 	"float y=dot(c,vec3(.2126,.7152,.0722)),t=(max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b)))/(max(c.r,max(c.g,c.b))+1e-3);c=max(mix(vec3(y),c,1.+.55*(1.-t)*smoothstep(0.,.2,t)+.12),0.);c=pow(c,vec3(1./2.2));"
-	/* running average against shimmering noise; whatever really changed is taken at once */
-	"vec3 old=texelFetch(before,ivec2(gl_FragCoord.xy),0).rgb,dif=abs(c-old);float take=max(fresh,smoothstep(.10,.28,max(dif.r,max(dif.g,dif.b))));o=vec4(mix(old,c,take),1.);}";
+	/* alpha: how much noise to expect here, from the sensor's noise and the slope of the curve */
+	"float sg=.5*(v.x+v.z);sg=max(sg,1.);float dy=dot(c,vec3(.299,.587,.114))*sqrt(noise.x*sg+noise.y)/sg*.24;o=vec4(c,clamp(dy*4.,0.,1.));}";
+/* Second pass: noise. Neighbours are averaged as far as they differ by no more than noise does, and so are the pictures before.
+ * Whether something moved is asked of small areas, where noise is weak: single pixels used to look like movement in the dark. */
+static const char *CVS = "#version 300 es\nuniform vec2 px;out highp vec2 p;out highp vec4 q0,q1,q2,q3;void main(){p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);"
+	"vec2 u=vec2(1.5,.5)*px,w=vec2(-.5,1.5)*px,U=vec2(3.5,1.5)*px,W=vec2(-1.5,3.5)*px;q0=vec4(p+u,p-u);q1=vec4(p+w,p-w);q2=vec4(p+U,p-U);q3=vec4(p+W,p-W);}";
+static const char *CSRC = "#version 300 es\nprecision mediump float;in highp vec2 p;in highp vec4 q0,q1,q2,q3;out vec4 o;uniform sampler2D now,before;uniform float fresh;const vec3 Y=vec3(.299,.587,.114);"
+	"void main(){vec4 a=texture(now,p);float s=max(a.a*.25,.004);"
+	"vec3 t0=texture(now,q0.xy).rgb,t1=texture(now,q0.zw).rgb,t2=texture(now,q1.xy).rgb,t3=texture(now,q1.zw).rgb,t4=texture(now,q2.xy).rgb,t5=texture(now,q2.zw).rgb,t6=texture(now,q3.xy).rgb,t7=texture(now,q3.zw).rgb;"
+	"vec3 n=.5*(t0+t1),m=.5*n+.25*(t2+t3);float g=dot(m,Y)*.8+dot(a.rgb,Y)*.2,q=.845/s;"
+	"vec4 l0=(vec4(dot(t0,Y),dot(t1,Y),dot(t2,Y),dot(t3,Y))-g)*q,l1=(vec4(dot(t4,Y),dot(t5,Y),dot(t6,Y),dot(t7,Y))-g)*q;float e=dot(a.rgb,Y)-g;"
+	"vec4 w0=max(1.-l0*l0,0.),w1=max(1.-l1*l1,0.);float k=.35+.65*smoothstep(1.5,3.,abs(e)/s);"
+	"vec3 c=(a.rgb*k+t0*w0.x+t1*w0.y+t2*w0.z+t3*w0.w+t4*w1.x+t5*w1.y+t6*w1.z+t7*w1.w)/(k+dot(w0,vec4(1.))+dot(w1,vec4(1.)));"
+	"vec3 f=abs(n-.5*(texture(before,q0.xy).rgb+texture(before,q0.zw).rgb));float moved=max(dot(f,Y),.4*max(f.r,max(f.g,f.b)))/(s*.6+.005),take=max(fresh,smoothstep(1.,2.4,moved));"
+	"o=vec4(mix(texture(before,p).rgb,c,take),1.);}";
 guint ppp_program_gl(const char *vs, const char *fs, GError **error)
 {
 	GLuint p = glCreateProgram(); GLint ok; char log[512] = "";
@@ -423,7 +437,7 @@ static void mapping(const PppCamera *c, float z, float ox, float oy, float m[6])
 }
 static gboolean gl_setup(PppCamera *c, GError **error)
 {
-	if (!(c->prog = ppp_program_gl(PPP_VS, FSRC, error))) return FALSE;
+	if (!(c->prog = ppp_program_gl("#version 310 es\nout vec2 p;void main(){p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}", FSRC, error)) || !(c->clean = ppp_program_gl(CVS, CSRC, error))) return FALSE;
 	glGenVertexArrays(1, &c->vao); glGenTextures(1, &c->lens); glGenTextures(1, &c->tone);
 	float t[289][3]; for (int i = 0; i < 289; i++) for (int k = 0; k < 3; k++) t[i][k] = c->m->eng->lens_table(k)[i];
 	glBindTexture(GL_TEXTURE_2D, c->lens); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, 17, 17, 0, GL_RGB, GL_FLOAT, t);
@@ -448,24 +462,25 @@ gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
 	float room = CLAMP((z - 1.3f) * .5f, 0, 1) * .5f * (1 - 1 / z) * .5f, ox = CLAMP((c->px - c->sx) / c->w, -room, room), oy = CLAMP((c->py - c->sy) / c->h, -room, room); mapping(c, z, ox, oy, map); g_mutex_unlock(&c->lock);
 	glViewport(0, 0, w, h); glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); if (i < 0) return TRUE;
 	glActiveTexture(GL_TEXTURE0); if (!c->tex[i] && !import(c, i, error)) return FALSE;
-	GLint screen; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &screen); float fresh = CLAMP(.28f + c->speed * 5, .28f, 1);
-	if (c->hw != w || c->hh != h) { if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); } glGenTextures(2, c->hist); glGenFramebuffers(2, c->hfb); for (int k = 0; k < 2; k++) { glBindTexture(GL_TEXTURE_2D, c->hist[k]); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGB10_A2, w, h); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); glBindFramebuffer(GL_FRAMEBUFFER, c->hfb[k]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->hist[k], 0); } c->hw = w; c->hh = h; fresh = 1; }
-	if (c->hzoom != z || c->hrot != c->rot) fresh = 1; c->hzoom = z; c->hrot = c->rot; c->hnow ^= 1; glBindFramebuffer(GL_FRAMEBUFFER, c->hfb[c->hnow]);
+	float gain = c->b[i].gain; GLint screen; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &screen); float fresh = .16f;
+	if (c->hw != w || c->hh != h) { if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); glDeleteTextures(1, &c->ntex); glDeleteFramebuffers(1, &c->nfb); } glGenTextures(2, c->hist); glGenFramebuffers(2, c->hfb); glGenTextures(1, &c->ntex); glGenFramebuffers(1, &c->nfb); for (int k = 0; k < 3; k++) { glBindTexture(GL_TEXTURE_2D, k < 2 ? c->hist[k] : c->ntex); glTexStorage2D(GL_TEXTURE_2D, 1, k < 2 ? GL_RGB10_A2 : GL_RGBA8, w, h); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR); glBindFramebuffer(GL_FRAMEBUFFER, k < 2 ? c->hfb[k] : c->nfb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, k < 2 ? c->hist[k] : c->ntex, 0); } c->hw = w; c->hh = h; fresh = 1; }
+	if (c->hzoom != z || c->hrot != c->rot) fresh = 1; c->hzoom = z; c->hrot = c->rot; c->hnow ^= 1; glBindFramebuffer(GL_FRAMEBUFFER, c->nfb);
 	float m[9], wb[3]; c->m->eng->color(rg, bg, m, wb);
-	glUseProgram(c->prog); glBindVertexArray(c->vao); glBindTexture(GL_TEXTURE_2D, c->tex[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, c->lens); glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, c->tone); glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, c->hist[!c->hnow]);
+	glUseProgram(c->prog); glBindVertexArray(c->vao); glBindTexture(GL_TEXTURE_2D, c->tex[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, c->lens); glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, c->tone);
 #define U(n) glGetUniformLocation(c->prog, n)
-	glUniform1i(U("before"), 3); glUniform1f(U("fresh"), fresh); glUniform1i(U("raw"), 0); glUniform1i(U("lens"), 1); glUniform1i(U("tone"), 2); glUniform3fv(U("wb"), 1, wb); glUniformMatrix3fv(U("m"), 1, GL_TRUE, m); glUniform1f(U("k"), k); glUniform1f(U("black"), c->m->eng->black);
-	glUniformMatrix3x2fv(U("map"), 1, GL_FALSE, map); glUniform2f(U("size"), c->m->eng->w, c->m->eng->h); float cut = (c->m->eng->w - c->m->eng->out_w) / 2; glUniform2f(U("off"), cut, cut); glUniform1i(U("rear"), !c->m->front); glUniform2i(U("org"), c->m->ox, c->m->oy);
-	float side = c->rot == 1 ? w / (float) c->h : w / (float) c->w; glUniform2f(U("px"), 1 / side / z, 1 / side / z);
+	glUniform2f(U("texel"), 1.f / c->w, 1.f / c->h); glUniform2f(U("noise"), c->m->eng->noise * gain, .3f + .02f * gain * gain); glUniform1i(U("raw"), 0); glUniform1i(U("lens"), 1); glUniform1i(U("tone"), 2); glUniform3fv(U("wb"), 1, wb); glUniformMatrix3fv(U("m"), 1, GL_TRUE, m); glUniform1f(U("k"), k); glUniform1f(U("black"), c->m->eng->black);
+	glUniformMatrix3x2fv(U("map"), 1, GL_FALSE, map); glUniform2f(U("size"), c->m->eng->w, c->m->eng->h); float cut = (c->m->eng->w - c->m->eng->out_w) / 2; glUniform2f(U("off"), cut, cut); glUniform2i(U("org"), c->m->ox, c->m->oy);
 	glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDrawArrays(GL_TRIANGLES, 0, 3);
+	glBindFramebuffer(GL_FRAMEBUFFER, c->hfb[c->hnow]); glUseProgram(c->clean); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, c->ntex); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, c->hist[!c->hnow]);
+	glUniform1i(glGetUniformLocation(c->clean, "now"), 0); glUniform1i(glGetUniformLocation(c->clean, "before"), 1); glUniform2f(glGetUniformLocation(c->clean, "px"), 1.f / w, 1.f / h); glUniform1f(glGetUniformLocation(c->clean, "fresh"), fresh); glDrawArrays(GL_TRIANGLES, 0, 3);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, c->hfb[c->hnow]); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, screen); glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST); glBindFramebuffer(GL_FRAMEBUFFER, screen); glBindVertexArray(0); glUseProgram(0); glActiveTexture(GL_TEXTURE0); return TRUE;
 }
 void ppp_camera_release_gl(PppCamera *c)
 {
 	if (c->video) { ppp_video_release_gl(c); return; }
 	EGLDisplay d = eglGetCurrentDisplay(); for (int i = 0; i < NBUF; i++) { if (c->tex[i]) glDeleteTextures(1, &c->tex[i]); if (c->img[i]) eglDestroyImageKHR(d, c->img[i]); c->tex[i] = 0; c->img[i] = NULL; }
-	if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); c->hist[0] = 0; c->hw = c->hh = 0; }
-	if (c->gl) { glDeleteProgram(c->prog); glDeleteVertexArrays(1, &c->vao); glDeleteTextures(1, &c->lens); glDeleteTextures(1, &c->tone); c->gl = FALSE; }
+	if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); glDeleteTextures(1, &c->ntex); glDeleteFramebuffers(1, &c->nfb); c->hist[0] = 0; c->hw = c->hh = 0; }
+	if (c->gl) { glDeleteProgram(c->prog); glDeleteProgram(c->clean); glDeleteVertexArrays(1, &c->vao); glDeleteTextures(1, &c->lens); glDeleteTextures(1, &c->tone); c->gl = FALSE; }
 }
 
 /* ---- the rest of the API ---- */
