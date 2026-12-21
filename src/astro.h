@@ -13,10 +13,11 @@ typedef struct {
 	float focal_px;           /* focal length in pixels; 0: 3250 (3.64 mm over 1.12 um) */
 	float k1;                 /* radial distortion, x_d = x_u * (1 + k1 * r_u^2) in units of the focal length */
 	int fit_k1;               /* refine k1 from the star tracks once the sky has moved far enough (default on: pass -1 for off) */
-	const float *lens[3];     /* 17x17 gain tables for r, g, b, kept by pointer; all NULL: the daylight tables of the rear
+	const float *lens[3];     /* 17x17 gain tables for r, g, b, copied; all NULL: the daylight tables of the rear
 	                             camera when the frame is 4208x3120, else none */
 	float wb_r, wb_b;         /* white balance gains; 0: daylight, which keeps the colours of stars true */
-	const float *matrix;      /* 3x3 camera to sRGB, row major; NULL: the daylight matrix of the rear camera */
+	const float *matrix;      /* 3x3 camera to sRGB, row major, copied; NULL: the daylight matrix of the rear camera.
+	                             For lamp light pass wb, matrix and lens tables as PppEngine.color and lens_table give them */
 	const unsigned *defects;  /* sorted y*w+x from the dark calibration, may be NULL; not kept, copied */
 	int ndefects;
 	const float *glow;        /* smooth dark signal per unit of gain and second in cells of 64 px (PppDark.glow), may be NULL; not kept, copied */
@@ -46,7 +47,8 @@ typedef struct {
 	float turn;               /* how fast the sky turns against the camera, 1 = the rate of the stars. Above 1.05 while the
 	                             frames are back to back: the phone is moving, or focal_px is too small */
 	float k1;                 /* distortion in use */
-	float sky_part;           /* share of the picture that is sky */
+	float sky_part;           /* share of the picture that is sky; 0 until the sky has moved far enough to tell it from the
+	                             ground, and for good where nothing moves (a city at night: the plain sum is the picture) */
 	int hot;                  /* hot pixels found during the run */
 	long rejected;            /* samples left out as satellite or plane */
 	double ms_last, ms_mean;  /* time of astro_add */
