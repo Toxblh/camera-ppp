@@ -355,11 +355,15 @@ static void prep(int i, void *p)
 	if (wide) prepare_raw(r,1,tol*4,P->l[0]); else prepare_raw(r,0,tol,P->l[0]);
 	for (int l = 1; l < 5; l++) { int pw = P->w[l - 1]; for (int y = 0; y < P->h[l]; y++) { const uint16_t *a = P->l[l-1] + (size_t) 2 * y * pw, *b = a + pw; uint16_t *o = P->l[l] + (size_t) y * P->w[l]; for (int x = 0; x < P->w[l]; x++) o[x] = (a[2*x] + a[2*x+1] + b[2*x] + b[2*x+1] + 2) >> 2; } }
 }
-/* detail energy at quarter size, where noise is low; strong edges saturate */
-static double sharpness(const Pyr *p)
+/* Detail energy at quarter size; strong edges saturate. *noise: what the sensor's noise adds to it. In the dark that is most
+ * of it, and smeared frames used to pass for sharp ones. NOISE_LAP was measured on
+ * featureless noisy frames, gains 1 to 16. */
+#define NOISE_LAP 4.4f
+static double sharpness(const Job *j, const Pyr *p, double *noise)
 {
-	int w = p->w[1], h = p->h[1]; uint64_t s = 0;
-	for (int y = 4; y < h - 4; y += 2) { const uint16_t *a = p->l[1] + (size_t) y * w; for (int x = 4; x < w - 4; x++) { int d = 4 * a[x] - a[x - 1] - a[x + 1] - a[x - w] - a[x + w]; d = d * d; s += d > 25600 ? 25600 : d; } }
+	int w = p->w[1], h = p->h[1]; uint64_t s = 0, m = 0; size_t k = 0;
+	for (int y = 4; y < h - 4; y += 2) { const uint16_t *a = p->l[1] + (size_t) y * w; for (int x = 4; x < w - 4; x++) { int d = 4 * a[x] - a[x - 1] - a[x + 1] - a[x - w] - a[x + w]; d = d * d; s += d > 25600 ? 25600 : d; m += a[x]; } k += w - 8; }
+	*noise = NOISE_LAP * k * (j->shot * MAX(m * .25 / k - j->black, 0) + j->read);
 	return (double) s;
 }
 
@@ -845,7 +849,7 @@ static void chroma(const Job *j, float *C[3], const float *X, int w, int h,
 	box_small(strength,mc,hw,hh,2,T); box_small(guard,cov,hw,hh,2,T);
 	for (int i = 0; i < hn; i++) {
 		float v = MAX(energy[i]-mc[i]*mc[i]-cov[i]*cov[i],0.f);
-		float noise = (model*mg[i]+read)/j->n;
+		float noise = (model*mg[i]+read)*j->spread;     /* by the frames that really took part, not by those taken */
 		float lum = MAX(ig[i]-mg[i]*mg[i],0.f);
 		ig[i] = 1.f/(lum + 25*n2*(mg[i]+.02f));
 		/* CFA offsets can create chroma at a pure luminance edge.
@@ -854,7 +858,7 @@ static void chroma(const Job *j, float *C[3], const float *X, int w, int h,
 		/* Near bright edges, keep the wide fit unless there is
 		 * strong colour over a larger area than the fringe itself. */
 		float clip = CLAMP((mg[i]+2.5f*sqrtf(lum))/(j->norm*WHITE)*5.f-3.25f,0.f,1.f);
-		float threshold = (noise+5.f*read/j->n)*(1.6f+2.24f*j->wb[2]*j->wb[2]);
+		float threshold = (noise+5.f*read*j->spread)*(1.6f+2.24f*j->wb[2]*j->wb[2]);
 		guard[i] = 1.f-clip*CLAMP(1.5f - 3.f*energy[i]/(lum+mg[i]*mg[i]+1e-6f),0.f,1.f);
 		detail[i] = CLAMP((v-threshold)/(threshold+1e-9f),0.f,1.f);
 	}
@@ -888,7 +892,7 @@ static void chroma(const Job *j, float *C[3], const float *X, int w, int h,
 			for (int x = FM/2; x < hw-FM/2; x++) for (int k = 0; k < 2; k++) {
 				int i = y*w+2*x+k, u = x+2*k-1;
 				float ca = .75f*ar[x]+.25f*ar[u], cb = .75f*br[x]+.25f*br[u];
-				float sat = X[i] / (X[i]+2*n2+.0002f+0.50f*sqrtf(read/j->n));
+				float sat = X[i] / (X[i]+2*n2+.0002f+0.50f*sqrtf(read*j->spread));
 				/* Do not carry a bright intercept into deep shadow. */
 				float broad = ca*X[i]+cb;
 				broad *= MIN(1.f,2*X[i]/(mg[y1+x]+.0001f));
@@ -1059,7 +1063,8 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 	for (int i = 0; i <= 4096; i++) { float v = i / 4095.f; v = MIN(v * v, 1.f); g_srgb[i] = (v <= .0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - .055f) * 255 + .5f; }
 	par(n, prep, j);
 	if (j->failed) goto done;
-	double best = -1; for (int i = 0; i < n; i++) { double s = sharpness(&j->pyr[i]); j->sharp[i] = s; if (s > best) { best = s; j->ref = i; } }
+	double best = -1; for (int i = 0; i < n; i++) { double z, s = sharpness(j, &j->pyr[i], &z);
+		s = MAX(s - z, 0) + .03 * z; /* the share in reserve: where only noise is left, all frames count alike */ j->sharp[i] = s; if (s > best) { best = s; j->ref = i; } }
 	float rg = shot->wb_r, bg = shot->wb_b; if (rg <= 0 || bg <= 0) estimate_light(frames[j->ref], W * (1+j->wide), 1+j->wide, &rg, &bg);
 	lens_for(rg); color(rg, bg, j->m, j->wb);
 	/* frames smeared by hand shake count less, the sharpest one leads */
