@@ -39,6 +39,8 @@ typedef struct {
 	void (*set_defects)(const unsigned *list, int n);
 	float black, noise;     /* black level of truncated 8-bit samples; shot noise per unit of gain */
 	float black10;          /* black level of 10-bit samples */
+	void (*scene)(float gain, float ev);             /* before estimate_light on live frames and light_from_cells: gain, and time x gain in us */
+	void (*black_sites)(float gain, float over[4]);  /* what each colour site (R G / G B) has over black10 at this gain, 10-bit units */
 } PppEngine;
 extern const PppEngine ppp_rear, ppp_front;
 #ifdef __cplusplus

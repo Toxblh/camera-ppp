@@ -207,10 +207,28 @@ static void lens_for(float rg)
 }
 static const float *lens_table(int c) { if (g_lsc[1][0] == 0) lens_for(CAL_LAMP[0]); return g_lsc[c]; }
 
+/* How warm a light is, told by its red against its blue and given as the r/g of a light on the lamp-daylight line. A green tint
+ * (LED and fluorescent street lights) changes both alike and must not pass for coolness. */
+static float warmth(float rg, float bg) { return expf((logf(rg / bg) - 1.328f) / 2.84f); }
+/* What the camera thread knows of the scene: gain and light (time x gain, us). */
+static float g_gain = 1, g_dim;
+static void scene(float gain, float ev) { g_gain = gain; float t = CLAMP(logf(MAX(ev, 1.f) / 12000) / logf(8.f), 0.f, 1.f); g_dim = t * t * (3 - 2 * t); }
+/* What the black level of each colour site has over BLACK10, 10-bit units, order R G / G B. It grows with the gain, unlike
+ * for unlike sites, and left the dark parts green (tools/black.c, the level after it has settled for three seconds). */
+static void black_sites(float gain, float o[4])
+{
+#ifdef PPP_FRONT
+	(void) gain; o[0] = o[1] = o[2] = o[3] = 0;
+#else
+	static const float at[5][2] = { { 1, .27f }, { 4, 1.3f }, { 8, 1.5f }, { 14, .5f }, { 16, .5f } }; float b = at[0][1];
+	for (int i = 0; i < 4; i++) if (gain > at[i][0]) b = at[i][1] + (at[i+1][1] - at[i][1]) * MIN((gain - at[i][0]) / (at[i+1][0] - at[i][0]), 1.f);
+	o[0] = b; o[1] = b + .15f * gain; o[2] = b + .01f * gain; o[3] = b + .09f * gain;
+#endif
+}
 static void color(float rg, float bg, float m[9], float g[3])
 {
 	/* keep some of the warmth of lamp light, as the reference phone does */
-	float warm = CLAMP(1 - (.80f - rg) / .2f, 0.f, 1.f);
+	float warm = CLAMP(1 - (.80f - warmth(rg, bg)) / .2f, 0.f, 1.f);
 	for (int i = 0; i < 9; i++) m[i] = MATRIX[i] * warm + MATRIX_DAY[i] * (1 - warm); g[0] = (1 + .09f * warm) / (rg * GAIN_R); g[1] = 1; g[2] = (1 - .09f * warm) / (bg * GAIN_B);
 }
 
@@ -218,21 +236,27 @@ static void light_from_cells(const float cells[48 * 64][3], float *orr, float *o
 {
 	/* plausible lights lie on a bent line in log(r/g), log(b/g): lamp, daylight (measured), shade */
 	const float P[3][2] = { { logf(.86f), logf(.35f) }, { logf(CAL_WHITE_DAY[0]), logf(CAL_WHITE_DAY[1]) }, { logf(.48f), logf(.90f) } }; float len[2], all; for (int i = 0; i < 2; i++) len[i] = hypotf(P[i+1][0] - P[i][0], P[i+1][1] - P[i][1]); all = len[0] + len[1];
-	double hist[64] = { 0 }; lens_table(0);
+	/* Second axis: green tint, a factor on both ratios. Hardly any by day, when grass and trees would pass for it; up to a third
+	 * in the dark, where the light is made by lamps. The greatest agreement of cells wins, weighed by how likely such a light is. */
+	enum { NT = 48, NG = 24 }; const float G0 = -.06f, DG = .017f, wide = .035f + .13f * g_dim; static float hist[NT][NG], sm[NT][NG]; memset(hist, 0, sizeof hist); lens_table(0);
 	for (int cy = 1; cy < 48; cy++) for (int cx = 1; cx < 64; cx++) {
 		float s[3]; memcpy(s, cells[cy * 64 + cx], sizeof s); int li = (cy * 16 / 48) * 17 + cx * 16 / 64;
 		for (int c = 0; c < 3; c++) s[c] *= g_lsc[c][li];
 		s[0] /= SEE_R; s[2] /= SEE_B; if (s[1] < 4 || s[0] < 1 || s[2] < 1) continue;
-		float u = logf(s[0] / s[1]), v = logf(s[2] / s[1]), t = 0, d2 = 1e9;
-		for (int i = 0; i < 2; i++) { float dx = P[i+1][0] - P[i][0], dy = P[i+1][1] - P[i][1], q = ((u - P[i][0]) * dx + (v - P[i][1]) * dy) / (len[i] * len[i]), z = CLAMP(q, 0.f, 1.f), ex = u - P[i][0] - z * dx, ey = v - P[i][1] - z * dy, e = ex * ex + ey * ey; if (e < d2) { d2 = e; t = ((i ? len[0] : 0) + z * len[i]) / all; } }
-		double w = exp(-d2 / (2 * .08 * .08)) * sqrtf(MIN(s[1], 120.f));
-		float p = CLAMP(t, 0.f, 1.f) * 63; int i = (int) p; hist[i] += w * (1 - (p - i)); if (i < 63) hist[i + 1] += w * (p - i);
+		/* along u - v the tint cancels: that gives the place on the line, what is left is the tint */
+		float u = logf(s[0] / s[1]), v = logf(s[2] / s[1]), d = u - v, t, at; int k = d < P[1][0] - P[1][1]; float a0 = P[k][0] - P[k][1], a1 = P[k+1][0] - P[k+1][1]; at = (d - a0) / (a1 - a0);
+		if (at < -.15f || at > 1.15f) continue; at = CLAMP(at, 0.f, 1.f); float tint = P[k][0] + at * (P[k+1][0] - P[k][0]) - u; t = (k * len[0] + at * len[k]) / all * (NT - 1); float g = (tint - G0) / DG;
+		if (g < 0 || g >= NG - 1) continue; int i = (int) t, j = (int) g; float w = sqrtf(MIN(s[1], 120.f)), ft = t - i, fg = g - j;
+		hist[i][j] += w * (1 - ft) * (1 - fg); hist[i][j+1] += w * (1 - ft) * fg; if (i < NT - 1) { hist[i+1][j] += w * ft * (1 - fg); hist[i+1][j+1] += w * ft * fg; }
 	}
-	double best = -1, sm[64]; int bi = 10;
-	for (int i = 0; i < 64; i++) { sm[i] = 0; for (int j = -5; j <= 5; j++) if (i + j >= 0 && i + j < 64) sm[i] += hist[i + j] * (6 - abs(j)); if (sm[i] > best) { best = sm[i]; bi = i; } }
-	double a = 0, b = 1e-6; for (int j = -7; j <= 7; j++) if (bi + j >= 0 && bi + j < 64) { a += hist[bi + j] * (bi + j); b += hist[bi + j]; }
-	float t = best > 1 ? a / b / 63 : .15f;
-	float at = t * all; int i = at > len[0]; if (i) at -= len[0]; at /= len[i]; *orr = expf(P[i][0] + at * (P[i+1][0] - P[i][0])); *obb = expf(P[i][1] + at * (P[i+1][1] - P[i][1]));
+	float best = -1; int bt = 8, bg_ = 4;
+	for (int i = 0; i < NT; i++) for (int j = 0; j < NG; j++) {
+		float q = 0; for (int y = -4; y <= 4; y++) for (int x = -3; x <= 3; x++) if (i + y >= 0 && i + y < NT && j + x >= 0 && j + x < NG) q += hist[i+y][j+x] * (5 - abs(y)) * (4 - abs(x));
+		float tint = G0 + j * DG; sm[i][j] = q * expf(-tint * tint / (2 * wide * wide)); if (sm[i][j] > best) { best = sm[i][j]; bt = i; bg_ = j; }
+	}
+	double a = 0, c = 0, b = 1e-6; for (int y = -5; y <= 5; y++) for (int x = -4; x <= 4; x++) if (bt + y >= 0 && bt + y < NT && bg_ + x >= 0 && bg_ + x < NG) { float h = hist[bt+y][bg_+x]; a += h * (bt + y); c += h * (bg_ + x); b += h; }
+	float t = best > 1 ? a / b / (NT - 1) : .15f, tint = best > 1 ? G0 + c / b * DG : 0;
+	float at = t * all; int i = at > len[0]; if (i) at -= len[0]; at /= len[i]; *orr = expf(P[i][0] + at * (P[i+1][0] - P[i][0]) - tint); *obb = expf(P[i][1] + at * (P[i+1][1] - P[i][1]) - tint);
 }
 /* Both input formats share the noise model and the calibration in 8-bit DN. */
 static inline unsigned sample(const uint8_t *p, size_t x, int wide)
@@ -245,7 +269,7 @@ static inline void put_sample(uint8_t *p, size_t x, int wide, unsigned v)
 }
 static void estimate_light(const uint8_t *raw, int stride, int bps, float *orr, float *obb)
 {
-	float cells[48 * 64][3]; memset(cells, 0, sizeof cells);
+	float cells[48 * 64][3], off[4] = { 0 }; memset(cells, 0, sizeof cells); if (bps == PPP_LIVE) black_sites(g_gain, off); const float lift[3] = { off[0] * .25f, (off[1] + off[2]) * .125f, off[3] * .25f };
 	for (int cy = 1; cy < 48; cy++) for (int cx = 1; cx < 64; cx++) {
 		int x0 = cx * (W / 64) & ~1, y0 = cy * (H / 49) & ~1; float s[3] = { 0 }; int clip = 0; int wide = bps == PPP_LIVE ? 2 : bps == 2;
 		for (int j = 0; j < 16; j += 4) {
@@ -256,7 +280,7 @@ static void estimate_light(const uint8_t *raw, int stride, int bps, float *orr, 
 				s[0] += sample(a,i,wide) * k; s[1] += g * .5f; s[2] += sample(b,i+1,wide) * k; clip |= g > 480;
 			}
 		}
-		if (!clip) for (int c = 0; c < 3; c++) cells[cy * 64 + cx][c] = s[c] / 32 - (wide ? BLACK10*.25f : BLACK);
+		if (!clip) for (int c = 0; c < 3; c++) cells[cy * 64 + cx][c] = s[c] / 32 - (wide ? BLACK10*.25f + lift[c] : BLACK);
 	}
 	light_from_cells(cells, orr, obb);
 }
@@ -1066,7 +1090,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 	double best = -1; for (int i = 0; i < n; i++) { double z, s = sharpness(j, &j->pyr[i], &z);
 		s = MAX(s - z, 0) + .03 * z; /* the share in reserve: where only noise is left, all frames count alike */ j->sharp[i] = s; if (s > best) { best = s; j->ref = i; } }
 	float rg = shot->wb_r, bg = shot->wb_b; if (rg <= 0 || bg <= 0) estimate_light(frames[j->ref], W * (1+j->wide), 1+j->wide, &rg, &bg);
-	lens_for(rg); color(rg, bg, j->m, j->wb);
+	lens_for(warmth(rg, bg)); color(rg, bg, j->m, j->wb);
 	/* frames smeared by hand shake count less, the sharpest one leads */
 	for (int i = 0; i < n; i++) { float q = j->sharp[i] / MAX(best, 1); j->sharp[i] = i == j->ref ? 1 : MAX(q * q * q, .02f); }
 	par(n, align, j);
@@ -1103,4 +1127,4 @@ const PppEngine ppp_front
 #else
 const PppEngine ppp_rear
 #endif
-	= { W, H, PPP_OUT_W, PPP_OUT_H, develop, estimate_light, light_from_cells, color, lens_table, { .734f, .411f }, set_defects, BLACK, NOISE_A, BLACK10 };
+	= { W, H, PPP_OUT_W, PPP_OUT_H, develop, estimate_light, light_from_cells, color, lens_table, { .734f, .411f }, set_defects, BLACK, NOISE_A, BLACK10, scene, black_sites };

@@ -14,7 +14,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private const int PHOTO = 1;
 	private const string TORCH = "/sys/class/leds/white:flash/brightness";
 	private const string[] MODES = { "Видео", "Фото", "Ночь", "Штатив", "Звёзды" };
-	private const string[] HINTS = { "", "", "Держите телефон ровно", "Не трогайте телефон", "Минута на неподвижной опоре, фокус вдаль" };
+	private const string[] HINTS = { "", "Темно, держите ровно", "Держите телефон ровно", "Не трогайте телефон", "Минута на неподвижной опоре" };
 
 	private Ppp.Camera? camera;
 	private Settings settings = new Settings ();
@@ -42,6 +42,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private SensorProxy? sensor;
 	private Feedback? feedback;
 	private int mode = PHOTO;
+	private int slow_shots;
+	private uint slow_awake;
 	private bool front;
 	private Gtk.Button flip;
 	private Gtk.Box zooms;
@@ -533,7 +535,15 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		if (mode == PHOTO)
 			view.blink ();
 		hint.label = HINTS[mode];
+		/* a minute without a touch would dim the screen, and that closes the camera */
+		var slow = mode != PHOTO;
+		if (slow && slow_shots++ == 0)
+			slow_awake = application.inhibit (this, Gtk.ApplicationInhibitFlags.IDLE, "Идёт съёмка");
 		camera.shoot (path, exif_orientation (), (Ppp.Mode) (mode - PHOTO), settings.raw, (p, error, seconds, used) => {
+			if (slow && --slow_shots == 0 && slow_awake != 0) {
+				application.uninhibit (slow_awake);
+				slow_awake = 0;
+			}
 			if (error != null)
 				toasts.add_toast (new Adw.Toast (error));
 			else

@@ -31,7 +31,7 @@ struct Video {
 	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; struct Encoder *enc; GThread *filmer, *film_thread;
 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
 	guint8 lin[256]; float linf[256];
-	gboolean pvalid;
+	gboolean pvalid; float blackgain;   /* the gain the ISP's black level was set for */
 	/* contrast focus */
 	float sharp, best; int bestpos, step, left; int wait;
 	/* recording */
@@ -60,12 +60,12 @@ static void params(PppCamera *c, gboolean all)
 	int i = 0; while (i < NP && v->pbusy[i]) i++; if (i == NP) return;
 	struct rkisp1_params_cfg *p = v->par[i]; memset(p, 0, sizeof *p); float m[9], g[3]; film_color(c, m, g);
 	if (v->flat) { g[0] = g[1] = g[2] = 1; for (int k = 0; k < 9; k++) m[k] = k % 4 == 0; }
-	guint32 mods = RKISP1_CIF_ISP_MODULE_AWB_GAIN | RKISP1_CIF_ISP_MODULE_CTK;
+	guint32 mods = RKISP1_CIF_ISP_MODULE_AWB_GAIN | RKISP1_CIF_ISP_MODULE_CTK | RKISP1_CIF_ISP_MODULE_BLS;
+	{ float o[4]; int b[4]; c->m->eng->black_sites(c->gain, o); for (int k = 0; k < 4; k++) b[k] = lrintf((c->m->eng->black10 + o[k]) * 4) - v->pedestal; p->others.bls_config.fixed_val = (struct rkisp1_cif_isp_bls_fixed_val) { .r = b[0], .gr = b[1], .gb = b[2], .b = b[3] }; v->blackgain = c->gain; }
 	p->others.awb_gain_config = (struct rkisp1_cif_isp_awb_gain_config) { .gain_red = MIN(lrintf(g[0] * 256), 1023), .gain_green_r = 256, .gain_green_b = 256, .gain_blue = MIN(lrintf(g[2] * 256), 1023) };
 	for (int k = 0; k < 9; k++) p->others.ctk_config.coeff[k / 3][k % 3] = (guint16) (lrintf(CLAMP(m[k], -7.9f, 7.9f) * 128)) & 0x7ff;
 	if (all) {
-		mods |= RKISP1_CIF_ISP_MODULE_BLS | RKISP1_CIF_ISP_MODULE_LSC | RKISP1_CIF_ISP_MODULE_GOC | RKISP1_CIF_ISP_MODULE_FLT | RKISP1_CIF_ISP_MODULE_DPCC;
-		const int bl = lrintf(c->m->eng->black * 16) - v->pedestal; p->others.bls_config.fixed_val = (struct rkisp1_cif_isp_bls_fixed_val) { bl, bl, bl, bl };
+		mods |= RKISP1_CIF_ISP_MODULE_LSC | RKISP1_CIF_ISP_MODULE_GOC | RKISP1_CIF_ISP_MODULE_FLT | RKISP1_CIF_ISP_MODULE_DPCC;
 		struct rkisp1_cif_isp_lsc_config *l = &p->others.lsc_config; l->config_width = c->w; l->config_height = c->h;
 		for (int y = 0; y < 17; y++) for (int x = 0; x < 17; x++) { l->r_data_tbl[y][x] = MIN(lrintf(c->m->eng->lens_table(0)[y * 17 + x] * 1024), 4095); l->gr_data_tbl[y][x] = l->gb_data_tbl[y][x] = MIN(lrintf(c->m->eng->lens_table(1)[y * 17 + x] * 1024), 4095); l->b_data_tbl[y][x] = MIN(lrintf(c->m->eng->lens_table(2)[y * 17 + x] * 1024), 4095); }
 		for (int k = 0; k < 8; k++) { l->x_size_tbl[k] = c->w * (k + 1) / 16 - c->w * k / 16; l->y_size_tbl[k] = c->h * (k + 1) / 16 - c->h * k / 16; l->x_grad_tbl[k] = lrint(32768. / l->x_size_tbl[k]); l->y_grad_tbl[k] = lrint(32768. / l->y_size_tbl[k]); }
@@ -168,12 +168,12 @@ static void measure(PppCamera *c, const guint8 *y, int stride)
 			for (int cx = 1; cx < 64; cx++) { int i = cx * w / 64 & ~1; float Y = 0, U = 0, V = 0; for (int k = 0; k < 8; k += 2) { Y += row[i + k]; U += ruv[i + k]; V += ruv[i + k + 1]; } Y = (Y / 4 - 16) / 219; U = (U / 4 - 128) / 224; V = (V / 4 - 128) / 224;
 				float rgb[3] = { Y + 1.5748f * V, Y - .1873f * U - .4681f * V, Y + 1.8556f * U }; if (rgb[0] > .93f || rgb[1] > .93f || rgb[2] > .93f || Y < .06f) continue; for (int k = 0; k < 3; k++) rgb[k] = v->linf[CLAMP(lrintf(rgb[k] * 219 + 16), 0, 255)];
 				float *o = cells[cy * 64 + cx]; int li = cy * 16 / 48 * 17 + cx * 16 / 64; for (int k = 0; k < 3; k++) o[k] = MAX((I[3*k] * rgb[0] + I[3*k+1] * rgb[1] + I[3*k+2] * rgb[2]) / g[k] / c->m->eng->lens_table(k)[li] * 239, 0); } }
-		float rg, bg, s = c->seq < 40 ? .7f : .12f; c->m->eng->light_from_cells(cells, &rg, &bg); if (fabsf(rg - c->rg) + fabsf(bg - c->bg) > .01f) { c->rg += s * (rg - c->rg); c->bg += s * (bg - c->bg); params(c, FALSE); }
+		float rg, bg, s = c->seq < 40 ? .7f : .12f; c->m->eng->scene(c->gain, c->tev); c->m->eng->light_from_cells(cells, &rg, &bg); if (fabsf(rg - c->rg) + fabsf(bg - c->bg) > .01f || fabsf(c->gain / MAX(v->blackgain, .1f) - 1) > .1f) { c->rg += s * (rg - c->rg); c->bg += s * (bg - c->bg); params(c, FALSE); }
 	}
 	if (c->settle) return;
 	float top = v->linf[MIN(q, 255)], f = q >= 232 ? .6f : .52f / MAX(top, .01f); if (c->tapped && rn) f = CLAMP(.2f / MAX(roi / rn, .004f), f * .4f, f * 2.5f);
 	if (f > .85f && f < 1.18f) return; f = powf(CLAMP(f, .3f, 4.f), .6f); /* no visible jumps on film */
-	float us, gain, ev = CLAMP(c->tev * f, 40.f, 480000.f); ppp_program(c, ev, 20000, &us, &gain); us = MIN(us, 30000); gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); if (fabsf(us * gain / (c->tus * c->tgain) - 1) > .04f) { c->tev = us * gain; ppp_expose(c, us, gain); c->settle = 3; }
+	float us, gain, ev = CLAMP(c->tev * f, 40.f, 480000.f); ppp_program(c, ev, 30000, &us, &gain); us = MIN(us, 30000); gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); if (fabsf(us * gain / (c->tus * c->tgain) - 1) > .04f) { c->tev = us * gain; ppp_expose(c, us, gain); c->settle = 3; }
 }
 /* No phase pixels behind the binning: climb the contrast hill. */
 static float contrast(PppCamera *c, const guint8 *y, int stride)

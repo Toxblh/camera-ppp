@@ -38,10 +38,12 @@ typedef struct {
 #define PD_GOOD .14f
 #define PPP_DIGITAL(c) ((c)->m->front ? 512 : 1024)   /* the drivers' digital gain, 256 being one; see ppp_expose */
 #define PPP_LEAST_GAIN(c) (256.f / PPP_DIGITAL(c))
-#define NOISE_FLOOR 1.5f
+/* read noise of a sample in 8-bit units, measured (tools/noise.c); with a fixed 1.5 noise passed for texture in the dark and the focus chased it */
+#define NOISE_FLOOR(c, g) ((c)->m->front ? .3f + .015f * (g) * (g) : .04f + .105f * (g) * (g))
 
 typedef struct { guint8 *map; size_t len; int fd; float us, gain; int focus; guint seq; gboolean steady; float mean; } Buf;
-typedef struct { guint8 *f[32]; int n, target; gboolean dark; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
+#define PATCHES (32 * 24)
+typedef struct Shot { guint8 *f[32]; int n, target; gboolean dark; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; int mb; float ref_ev, ref[32 * 24][4]; /* the viewfinder's light before the shot, see black_drift */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
 
 /* what the viewfinder needs of the newest frame, under a lock of its own */
 typedef struct { gboolean ok; int id; float gain, mean, level, white, rg, bg, step, px, py, sx, sy; } View;
