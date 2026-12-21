@@ -36,7 +36,15 @@
 #define PPP_CROP 16
 #define BLACK 4.f
 #define BLACK10 16.f
-#define NOISE_A .045f           /* shot noise: var = A*gain*signal + B(gain), in DN */
+/* Single-sample variance in legacy DN, before shading and white balance.
+ * The public coefficient is the one for current native captures. */
+#define NOISE_A .045f
+static inline void noise_params(float gain, int wide, float *shot, float *read)
+{
+	(void)wide;
+	*shot = NOISE_A*gain;
+	*read = .3f + .015f*gain*gain;
+}
 #define SHADE CAL_FRONT_SHADE
 /* The fit behind CAL_FRONT_SHADE (tools/fit-front.py) had samples only where the reference photo overlaps the wide front
  * view. Its dip of 3 % in the red at mid radius is real (a grey wall shows the ring without it), but past r2 = .52 the
@@ -62,6 +70,12 @@
  * byte stream lost ~1.5 codes to truncation before black subtraction. */
 #define BLACK10 64.4f
 #define NOISE_A .172f
+static inline void noise_params(float gain, int wide, float *shot, float *read)
+{
+	/* The older, digitally amplified byte recordings have a higher floor. */
+	*shot = (wide ? NOISE_A : .170f)*gain;
+	*read = wide ? .04f + .105f*gain*gain : .2f*gain*gain;
+}
 #define SHADE CAL_SHADE
 #define SHADE_R2 1.f
 #define MATRIX CAL_M
@@ -253,12 +267,12 @@ typedef struct { float lens[3][17][W]; } Rows;
 typedef struct { uint16_t *l[5]; int w[5], h[5]; } Pyr;
 typedef struct {
 	atomic_int failed;
-	int n, ref, wide; uint8_t **raw; float gain, black; Pyr pyr[MAXN];
+	int n, ref, wide; uint8_t **raw; float shot, read, black; Pyr pyr[MAXN];
 	float fu[MAXN][TY][TX], fv[MAXN][TY][TX];   /* flow, half-size pixels */
 	float (*trust)[BY][BX]; float shake[MAXN], drop[MAXN], sharp[MAXN];
 	float wb[3], m[9]; Rows *rows;
 	uint16_t *mrg[3], *clean[3]; float power[BY][BX], width[BY][BX], means[BY][BX][4];
-	float norm, noise, ev; int fine; float *ab[4]; int lw, lh;
+	float norm, spread, ev; int fine; float *ab[4]; int lw, lh;
 	uint8_t *rgb;
 } Job;
 
@@ -337,7 +351,7 @@ static void prep(int i, void *p)
 		if (!P->l[l]) { j->failed = 1; return; }
 		w /= 2; h /= 2;
 	}
-	int tol = CLAMP((int)(5*sqrtf(NOISE_A*j->gain*20 + .3f + .02f*j->gain*j->gain)),8,60);
+	int tol = CLAMP((int)(3.20f*sqrtf(j->shot*20+j->read)),8,60);
 	if (wide) prepare_raw(r,1,tol*4,P->l[0]); else prepare_raw(r,0,tol,P->l[0]);
 	for (int l = 1; l < 5; l++) { int pw = P->w[l - 1]; for (int y = 0; y < P->h[l]; y++) { const uint16_t *a = P->l[l-1] + (size_t) 2 * y * pw, *b = a + pw; uint16_t *o = P->l[l] + (size_t) y * P->w[l]; for (int x = 0; x < P->w[l]; x++) o[x] = (a[2*x] + a[2*x+1] + b[2*x] + b[2*x+1] + 2) >> 2; } }
 }
@@ -509,8 +523,8 @@ static void trust(int i, void *p)
 			T[b][a] = 1;
 			/* Broaden the spatial kernel only at low signal-to-noise ratios. */
 			float mean = MAX(j->pyr[i].l[3][b*BX+a]*.25f-j->black,0.f);
-			float var = NOISE_A*j->gain*mean+.3f+.02f*j->gain*j->gain;
-			j->width[b][a] = 3.f-1.5f*var/(var+.06f*mean*mean);
+			float var = j->shot*mean+j->read;
+			j->width[b][a] = 3.2f-1.55f*var/(var+.24f*mean*mean);
 		}
 		return;
 	}
@@ -522,14 +536,14 @@ static void trust(int i, void *p)
 		int sad = 0, sd = 0, sa = 0;
 		for (int yy = 0; yy < 8; yy++) { const uint16_t *q = A + (size_t) (y + yy) * GW + x, *r = B + (size_t) (y + yy + vi) * GW + x + ui;
 			for (int xx = 0; xx < 8; xx++) { int c = ((16 - fy) * ((16 - fx) * r[xx] + fx * r[xx + 1]) + fy * ((16 - fx) * r[xx + GW] + fx * r[xx + GW + 1]) + 16) >> 5, e = q[xx] * 8, d = c - e; sad += abs(d); sd += d; sa += e; } }
-		float mean = sa / 2048.f, sig = sqrtf((NOISE_A * j->gain * MAX(mean - j->black, 0.f) + .3f + .02f * j->gain * j->gain) * (.25f * .141f + .25f * .11f)); /* after averaging the CFA cell and the binomial */
-		float m1 = sad / 2048.f / (1.13f * sig + .012f * mean + .25f), m2 = fabsf(sd / 2048.f) / (.5f * sig + .012f * mean + .25f);
+		float mean = sa / 2048.f, sig = sqrtf((j->shot*MAX(mean-j->black,0.f)+j->read) * (.25f * .141f + .25f * .11f)); /* after averaging the CFA cell and the binomial */
+		float m1 = sad / 2048.f / (0.960f * sig + .012f * mean + .25f), m2 = fabsf(sd / 2048.f) / (0.425f * sig + .012f * mean + .25f);
 		float color[4], diff = 0;
 		int sx = (x+lrintf(u))*2, sy = (y+lrintf(v))*2;
 		if (j->wide) cell_mean(j->raw[i],sx,sy,1,color);
 		else cell_mean(j->raw[i],sx,sy,0,color);
 		for (int k = 0; k < 4; k++) diff = MAX(diff,fabsf(color[k]-j->means[b][a][k]));
-		float m3 = diff/(1.2f*sig+.035f*mean+.7f);
+		float m3 = diff/(0.80f*sig+.035f*mean+.7f);
 		t[b][a] = CLAMP(2.6f - MAX(m3,MAX(m1,m2*.75f)),0.f,1.f);
 	}
 	for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) { float m = 1; for (int d = -1; d <= 1; d++) for (int c = -1; c <= 1; c++) if (b + d >= 0 && b + d < BY && a + c >= 0 && a + c < BX) m = MIN(m, .25f * (abs(c) + abs(d)) + t[b + d][a + c]); T[b][a] = m; sum += m; }
@@ -675,64 +689,79 @@ static void merge_tile(int task, void *p)
 
 /* The different CFA lattices leave correlated errors in colour differences.
  * Share high frequencies across channels only where the local chroma
- * variance is consistent with noise. The 3x3 footprint also suppresses
- * the alternating sample density of a nearly static burst. */
+ * variance is consistent with noise.
+ *
+ * In a nearly static burst every second site of a colour is measured and
+ * the others are interpolated, so the merged planes carry a pattern at the
+ * mosaic frequencies (half a cycle per pixel along either axis or both).
+ * Detail is therefore taken from a (-1 4 10 4 -1)/16 filter, which is zero
+ * exactly there and flat below, never from the merged sample itself: twice
+ * its difference from the 3x3 mean restores the response up to a quarter
+ * cycle without bringing the pattern back. */
 static void reconstruct(int t, void *p)
 {
 	Job *j = p;
-	enum { P = 256, M = P+2 };
+	enum { P = 256, G = 2, M = P+2*G };
 	int y0 = t*32, y1 = MIN(y0+32,H);
 	for (int x0 = 0; x0 < W; x0 += P) {
 		int w = MIN(P,W-x0);
-		float row[3][7][M];
-		for (int y = y0-1; y <= y1; y++) {
+		float row[5][10][M];
+		for (int y = y0-2; y <= y1+1; y++) {
 			int sy = CLAMP(y,0,H-1);
-			float (*a)[M] = row[(y+1)%3];
+			float (*a)[M] = row[(y+5)%5];
 			float gy = (j->fine ? RY0+.5f*sy-.25f : sy)*16.f/(H-1);
 			int yi = MIN((int)gy,15); gy -= yi;
-			for (int x = -1; x <= w; x++) {
+			for (int x = -G; x < w+G; x++) {
 				int sx = CLAMP(x+x0,0,W-1), i = sy*W+sx;
 				float rgb[3];
 				for (int k = 0; k < 3; k++) {
 					float raw = j->mrg[k][i]/SCALE-j->black;
 					const float (*lens)[W] = j->rows->lens[k];
 					rgb[k] = raw*(lens[yi][sx]*(1-gy)+lens[yi+1][sx]*gy);
-					if (k == 1) a[5][x+1] = raw;
-					if (k == 0) a[6][x+1] = raw;
-					if (k == 2) a[6][x+1] = MAX(a[6][x+1],raw);
+					if (k == 1) a[5][x+G] = raw;
+					if (k == 0) a[6][x+G] = raw;
+					if (k == 2) a[6][x+G] = MAX(a[6][x+G],raw);
 				}
 				float r = rgb[0], g = rgb[1], b = rgb[2];
 				float l = .25f*(r+2*g+b), u = r-g, v = b-g;
-				a[0][x+1] = l; a[1][x+1] = u; a[2][x+1] = v;
-				a[3][x+1] = l*l; a[4][x+1] = u*u+v*v;
+				a[0][x+G] = l; a[1][x+G] = u; a[2][x+G] = v;
+				a[3][x+G] = l*l; a[4][x+G] = u*u+v*v;
 			}
-			if (y <= y0) continue;
-			float (*b)[M] = row[y%3], (*c)[M] = row[(y+2)%3];
+			for (int k = 0; k < 3; k++) for (int x = G; x < w+G; x++)
+				a[7+k][x] = (10*a[k][x]+4*(a[k][x-1]+a[k][x+1])-a[k][x-2]-a[k][x+2])*(1.f/16);
+			if (y < y0+2) continue;
+			float (*b)[M] = row[(y+3)%5], (*c)[M] = row[(y+2)%5], (*d)[M] = row[(y+4)%5];
+			float (*e)[M] = row[(y+1)%5];
 			float avg[5][P];
-			for (int k = 0; k < 5; k++) for (int x = 1; x <= w; x++) {
-#define COL(i) (a[k][i]+2*b[k][i]+c[k][i])
-				avg[k][x-1] = (COL(x-1)+2*COL(x)+COL(x+1))*(1.f/16);
+			for (int k = 0; k < 5; k++) for (int x = G; x < w+G; x++) {
+#define COL(i) (c[k][i]+2*b[k][i]+d[k][i])
+				avg[k][x-G] = (COL(x-1)+2*COL(x)+COL(x+1))*(1.f/16);
 #undef COL
 			}
 			for (int x = 0; x < w; x++) {
+				int q = x+G;
 				float l = avg[0][x], u = avg[1][x], v = avg[2][x];
-				float noise = (NOISE_A*j->gain*MAX(l,0.f)+.3f+.02f*j->gain*j->gain) * j->power[(y-1)/BLK][(x0+x)/BLK];
-				float vl = MAX(avg[3][x]-l*l-.7f*noise,0.f), vc = MAX(avg[4][x]-u*u-v*v-8*noise,0.f);
-				float kl = 1.27f*vl/(vl+noise), kc = vc/(vc+8*noise);
-				l += kl*(b[0][x+1]-l); u += kc*(b[1][x+1]-u); v += kc*(b[2][x+1]-v);
+				float noise = (j->shot*MAX(l,0.f)+j->read) * j->power[(y-2)/BLK][(x0+x)/BLK];
+				/* at high gain the estimate itself is noisy: ask for more evidence */
+				noise *= 1.f+.45f*j->shot;
+				float vl = MAX(avg[3][x]-l*l-.112f*noise,0.f), vc = MAX(avg[4][x]-u*u-v*v-4.24f*noise,0.f);
+				float kl = vl/(vl+.16f*noise), kc = vc/(vc+4.24f*noise);
+				#define BAND(k) ((10*b[k][q]+4*(c[k][q]+d[k][q])-e[k][q]-a[k][q])*(1.f/16))
+				float m = BAND(7);
+				l += 2*kl*(m-l); u += kc*(BAND(8)-u); v += kc*(BAND(9)-v);
 				/* Restrict deblurring to the local range, including the
 				 * input itself so a thin highlight can survive. */
-				float lo = MIN(MIN(b[0][x],b[0][x+2]),MIN(a[0][x+1],c[0][x+1]));
-				float hi = MAX(MAX(b[0][x],b[0][x+2]),MAX(a[0][x+1],c[0][x+1]));
-				l = CLAMP(l,MIN(lo,b[0][x+1]),MAX(hi,b[0][x+1]));
+				float lo = MIN(MIN(b[0][q-1],b[0][q+1]),MIN(c[0][q],d[0][q]));
+				float hi = MAX(MAX(b[0][q-1],b[0][q+1]),MAX(c[0][q],d[0][q]));
+				l = CLAMP(l,MIN(lo,b[0][q]),MAX(hi,b[0][q]));
 				float g = l-.25f*(u+v), r = g+u, blue = g+v;
 				/* Both unsaturated colours must support lifting a clipped green. */
-				g += CLAMP((b[5][x+1]-222.f)/16.f,0.f,1.f)*MAX(MIN(r,blue)-g,0.f);
+				g += CLAMP((b[5][q]-222.f)/16.f,0.f,1.f)*MAX(MIN(r,blue)-g,0.f);
 				/* Ratios are unreliable once two channels hit the sensor ceiling.
 				 * Taper their differences instead of producing a coloured rim. */
-				float clip = CLAMP((MIN(b[5][x+1],b[6][x+1])-205.f)/30.f,0.f,1.f);
+				float clip = CLAMP((MIN(b[5][q],b[6][q])-205.f)/30.f,0.f,1.f);
 				r += clip*(g-r); blue += clip*(g-blue);
-				int i = (y-1)*W+x0+x;
+				int i = (y-2)*W+x0+x;
 				j->clean[0][i] = CLAMP(r*SCALE+512.5f,0.f,65535.f);
 				j->clean[1][i] = CLAMP(g*SCALE+512.5f,0.f,65535.f);
 				j->clean[2][i] = CLAMP(blue*SCALE+512.5f,0.f,65535.f);
@@ -772,9 +801,6 @@ static int analyse(Job *j)
 	}
 	tone_guide(L, w, h, 90 / DS, .35f, j->ab[0], j->ab[1], Y);
 	tone_guide(L, w, h, 24 / DS, .08f, j->ab[2], j->ab[3], Y);
-	/* noise of the merged image: 15th percentile of the local high-pass energy, var = noise^2 * Y */
-	int c = 0; for (int y = 64; y < H - 80; y += 48) for (int x = 64; x < W - 80 && c < (int) n; x += 48) { float q[12][12], m = 0, v = 0; for (int a = 0; a < 12; a++) for (int b = 0; b < 12; b++) { float o[3]; colour(j, (size_t) (y + a) * W + x + b, o); q[a][b] = LUMA(o); m += q[a][b]; } m /= 144; for (int a = 1; a < 11; a++) for (int b = 1; b < 11; b++) { float d = q[a][b] - (q[a-1][b-1] + q[a-1][b] + q[a-1][b+1] + q[a][b-1] + q[a][b] + q[a][b+1] + q[a+1][b-1] + q[a+1][b] + q[a+1][b+1]) / 9; v += d * d; } if (m > .02f && m < .9f) s[c++] = v / 100 / m; }
-	qsort(s, c, 4, cmpf); j->noise = c > 10 ? sqrtf(s[c * 15 / 100] * 1.15f) : .02f;
 	free(Y); return 0;
 }
 static uint8_t g_srgb[4097];
@@ -800,7 +826,7 @@ static void chroma(const Job *j, float *C[3], const float *X, int w, int h,
 	float *strength = E, *guard = E+hn, *detail = E+2*hn, *energy = E+3*hn;
 	float *g = Y, *mg = g+hn, *ig = mg+hn, *cc = ig+hn;
 	float *mc = B, *cov = mc+hn, *a = cov+hn, *b = a+hn;
-	float unit = j->norm*SCALE, read = (.3f+.02f*j->gain*j->gain)*unit*unit;
+	float unit = j->norm*SCALE, read = j->read*unit*unit;
 	for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) {
 		const float *q = X + 2*y*w + 2*x;
 		g[y*hw+x] = .25f*(q[0]+q[1]+q[w]+q[w+1]);
@@ -828,7 +854,7 @@ static void chroma(const Job *j, float *C[3], const float *X, int w, int h,
 		/* Near bright edges, keep the wide fit unless there is
 		 * strong colour over a larger area than the fringe itself. */
 		float clip = CLAMP((mg[i]+2.5f*sqrtf(lum))/(j->norm*WHITE)*5.f-3.25f,0.f,1.f);
-		float threshold = noise*(5.f+7.f*j->wb[2]*j->wb[2]);
+		float threshold = (noise+5.f*read/j->n)*(1.6f+2.24f*j->wb[2]*j->wb[2]);
 		guard[i] = 1.f-clip*CLAMP(1.5f - 3.f*energy[i]/(lum+mg[i]*mg[i]+1e-6f),0.f,1.f);
 		detail[i] = CLAMP((v-threshold)/(threshold+1e-9f),0.f,1.f);
 	}
@@ -862,7 +888,7 @@ static void chroma(const Job *j, float *C[3], const float *X, int w, int h,
 			for (int x = FM/2; x < hw-FM/2; x++) for (int k = 0; k < 2; k++) {
 				int i = y*w+2*x+k, u = x+2*k-1;
 				float ca = .75f*ar[x]+.25f*ar[u], cb = .75f*br[x]+.25f*br[u];
-				float sat = X[i] / (X[i]+2*n2+.0002f);
+				float sat = X[i] / (X[i]+2*n2+.0002f+0.50f*sqrtf(read/j->n));
 				/* Do not carry a bright intercept into deep shadow. */
 				float broad = ca*X[i]+cb;
 				broad *= MIN(1.f,2*X[i]/(mg[y1+x]+.0001f));
@@ -902,33 +928,56 @@ static void finish_strip(int s, void *p)
 	MARK(0);
 	/* Estimate the variance of structure above the noise floor, then
 	 * average overlapping local fits to avoid printing a box around edges. */
-	float model = NOISE_A*j->gain*j->norm*SCALE;
-	float n2 = MAX(MIN(j->noise*j->noise,model/j->n),1e-9f);
+	float model = j->shot*j->norm*SCALE;
+	float n2 = .2f*model*j->spread;
+	float unit_read = j->read*j->norm*SCALE/j->shot;
 	int radius = 3;
 	box_small(Y,A,w,h,radius,T);
 	for (size_t i = 0; i < n; i++) S[i] = Y[i]*Y[i];
 	box_small(S,B,w,h,radius,T);
 	for (size_t i = 0; i < n; i++) {
-		float v = n2*(A[i]+.02f), texture = MAX(B[i]-A[i]*A[i]-2.8f*v,0.f);
-		S[i] = texture / (texture+2.5f*v);
+		float v = n2*(A[i]+.01f+.45f*unit_read), texture = MAX(B[i]-A[i]*A[i]-2.5f*v,0.f);
+		S[i] = texture / (texture+1.4f*v);
 		B[i] = A[i]*(1-S[i]);
 	}
 	box_small(S,E,w,h,radius,T);
 	box_small(B,X,w,h,radius,T);
-	for (size_t i = 0; i < n; i++) {
-		X[i] = MAX(X[i]+E[i]*Y[i],1e-4f);
-		S[i] = E[i];
+	/* The wide window sees an edge from six pixels away and would leave
+	 * a band of grain beside it. There a 3x3 estimate decides instead. */
+	for (int y = 0; y < h; y++) {
+		const float *q = Y+y*w; float *t = T+y*w, *u = B+y*w;
+		t[0] = 3*q[0]; u[0] = 3*q[0]*q[0]; t[w-1] = 3*q[w-1]; u[w-1] = 3*q[w-1]*q[w-1];
+		for (int x = 1; x < w-1; x++) { t[x] = q[x-1]+q[x]+q[x+1]; u[x] = q[x-1]*q[x-1]+q[x]*q[x]+q[x+1]*q[x+1]; }
 	}
+	float extra = .01f+.45f*unit_read;
+	for (int y = 0; y < h; y++) {
+		int up = y ? -w : 0, dn = y < h-1 ? w : 0;
+		for (int x = 0; x < w; x++) {
+			int i = y*w+x;
+			float m = (T[i+up]+T[i]+T[i+dn])*(1.f/9), v = n2*(A[i]+extra);
+			float texture = MAX((B[i+up]+B[i]+B[i+dn])*(1.f/9)-m*m-2*v,0.f);
+			float near = m+texture/(texture+v)*(Y[i]-m);
+			X[i] = MAX(X[i]+E[i]*near,1e-4f);
+		}
+	}
+	memcpy(S,E,n*sizeof *S);
 	MARK(1);
 	chroma(j,C,X,w,h,n2,model,Y,B,E,T);
 	MARK(2);
-	/* A bounded inverse of the reconstruction blur. Never create a
-	 * new maximum or minimum on either side of a step. */
+	/* Steepen edges and lift texture with the Laplacian of a 3x3 binomial:
+	 * it peaks near a quarter cycle and is zero at the mosaic frequencies.
+	 * Never create a new maximum or minimum on either side of a step, go
+	 * easy on steps that are strong already, and at high gain. */
 	for (int y = 1; y < h-1; y++) for (int x = 1; x < w-1; x++) {
-		int i = y*w+x; const float *q = X+i;
+		const float *q = X+y*w+x;
+		T[y*w+x] = (4*q[0]+2*(q[-1]+q[1]+q[w]+q[-w])+q[-w-1]+q[-w+1]+q[w-1]+q[w+1])*(1.f/16);
+	}
+	for (int y = 2; y < h-2; y++) for (int x = 2; x < w-2; x++) {
+		int i = y*w+x; const float *q = X+i, *t = T+i;
 		float lo = MIN(MIN(q[-1],q[1]),MIN(q[w],q[-w])), hi = MAX(MAX(q[-1],q[1]),MAX(q[w],q[-w]));
-		float d = q[0]-A[i];
-		B[i] = CLAMP(q[0]+.12f*S[i]*d, MIN(lo,q[0]), MAX(hi,q[0]));
+		float d = t[0]-.25f*(t[-1]+t[1]+t[w]+t[-w]);
+		float limit = CLAMP(1.6f - 2.f*(hi-lo)/(q[0]+0.12f),.15f,1.f);
+		B[i] = CLAMP(q[0]+limit/(1.f+0.25f*j->shot)*5.f*S[i]*d, MIN(lo,q[0]), MAX(hi,q[0]));
 	}
 	MARK(3);
 	/* tone */
@@ -981,6 +1030,12 @@ static int merge(Job *j)
 	rows_init(j->rows, j->wb, j->fine);
 	par(j->fine ? 4*((BY+1)/2) : BY, merge_tile, j);
 	par((H+31)/32, reconstruct, j);
+	/* Mean inverse effective frame count: the finish scales the sensor's
+	 * noise model by it. Measuring noise in the picture instead mistook
+	 * fine texture for noise and noise without its finest part for none. */
+	double spread = 0;
+	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) spread += j->power[y][x];
+	j->spread = spread/(BX*BY);
 	for (int c = 0; c < 3; c++) {
 		free(j->mrg[c]); j->mrg[c] = j->clean[c]; j->clean[c] = NULL;
 	}
@@ -999,7 +1054,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 	if (!j) return -1;
 	atomic_init(&j->failed,0);
 	j->n = n; j->wide = shot->bits == 10; j->black = j->wide ? BLACK10*.25f : BLACK;
-	j->raw = frames; j->gain = shot->gain; j->ev = exp2f(shot->ev); j->fine = shot->superres == 2; j->rgb = rgb; j->trust = malloc(sizeof *j->trust * n);
+	j->raw = frames; noise_params(shot->gain,j->wide,&j->shot,&j->read); j->ev = exp2f(shot->ev); j->fine = shot->superres == 2; j->rgb = rgb; j->trust = malloc(sizeof *j->trust * n);
 	if (!j->trust) goto done;
 	for (int i = 0; i <= 4096; i++) { float v = i / 4095.f; v = MIN(v * v, 1.f); g_srgb[i] = (v <= .0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - .055f) * 255 + .5f; }
 	par(n, prep, j);
