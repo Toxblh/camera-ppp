@@ -1,32 +1,31 @@
 window.camera, window.camera .viewfinder { background: #000; color: #fff; }
 .viewfinder { border-radius: 18px; }
 
-.tools { padding: 4px 12px; }
-.landscape .tools { padding: 12px 6px; }
-.tools button { min-width: 40px; min-height: 40px; padding: 0; border-radius: 999px; background: none; color: #fff; }
+/* every touch target is at least 44 px; where the drawn shape is smaller, it sits on the label inside */
+.tools { padding: 2px 8px; }
+.landscape .tools { padding: 8px 2px; }
+.tools button { min-width: 44px; min-height: 44px; padding: 0; border-radius: 999px; background: none; color: #fff; font-size: 13px; font-weight: 600; }
 .tools button:checked { background: #ffd95a; color: #000; }
+.tools button.on { color: #ffd95a; }
 
-.zooms { background: rgba(0,0,0,.35); border-radius: 999px; padding: 3px; }
-.zooms button { min-width: 30px; min-height: 30px; padding: 0; border-radius: 999px; background: none; color: #fff; font-size: 12px; font-weight: 600; transition: all 160ms; }
-.zooms button:checked { min-width: 38px; min-height: 38px; background: rgba(0,0,0,.55); color: #ffd95a; font-size: 13px; }
+.modes button { min-height: 44px; min-width: 0; padding: 0 3px; border-radius: 0; background: none; box-shadow: none; color: rgba(255,255,255,.72); font-size: 14px; font-weight: 500; }
+.modes button > label { padding: 5px 9px; border-radius: 999px; transition: background 160ms; }
+.modes button:checked { color: #fff; }
+.modes button:checked > label { background: rgba(255,255,255,.18); }
+.landscape .modes { padding: 0 2px; }
 
-.modes { padding: 10px 0 2px; }
-.landscape .modes { padding: 0 2px 0 10px; }
-.modes button { min-height: 28px; padding: 2px 14px; border-radius: 999px; background: none; color: rgba(255,255,255,.72); font-size: 14px; font-weight: 500; transition: background 160ms; }
-.modes button:checked { background: rgba(255,255,255,.18); color: #fff; }
-
-.controls { padding: 8px 32px 20px; }
-.landscape .controls { padding: 16px 18px 16px 8px; }
+.controls { padding: 2px 32px 12px; }
+.landscape .controls { padding: 12px 14px 12px 6px; }
 .shutter { min-width: 66px; min-height: 66px; padding: 0; margin: 9px; border-radius: 999px; background: #fff; box-shadow: none; transition: transform 110ms, background 110ms; }
 .shutter:active { transform: scale(.88); background: #ddd; }
 .shutter:disabled { background: rgba(255,255,255,.35); opacity: 1; }
 .thumb { padding: 0; margin: 5px; border-radius: 999px; background: none; }
 .thumb:disabled { opacity: .5; }
 .round { padding: 0; margin: 5px; border-radius: 999px; background: rgba(255,255,255,.14); color: #fff; font-size: 13px; font-weight: 600; }
-.round.on { color: #ffd95a; }
 
 .details { background: rgba(0,0,0,.45); border-radius: 999px; padding: 3px 12px; font-size: 11px; font-feature-settings: "tnum"; }
-.hint { background: rgba(0,0,0,.55); border-radius: 999px; padding: 8px 18px; font-size: 15px; font-weight: 500; }
+.hint { background: rgba(0,0,0,.55); border-radius: 999px; padding: 7px 16px; font-size: 14px; font-weight: 500; font-feature-settings: "tnum"; }
+.held { background: #ffd95a; color: #000; border-radius: 999px; padding: 3px 12px 3px 9px; font-size: 12px; font-weight: 600; }
 .shutter.video { background: #ff3b30; }
 .shutter.video.recording { border-radius: 14px; min-width: 34px; min-height: 34px; margin: 25px; }
-.levels button, .levels button:checked { min-height: 32px; padding: 0 12px; font-size: 12px; }
+

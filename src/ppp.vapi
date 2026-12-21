@@ -23,6 +23,9 @@ namespace Ppp {
 		public void set_rotation (int quarter_turns);
 		public void set_zoom (double zoom);
 		public void set_brightness (double stops);
+#if PPP_LOCK
+		public void set_lock (bool on);
+#endif
 		public double get_progress ();
 		public void move_lens (int position);
 		public Focus get_focus ();

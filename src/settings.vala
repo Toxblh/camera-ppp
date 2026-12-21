@@ -5,6 +5,7 @@ public class CameraPpp.Settings : Object {
 	public bool details { get; set; }
 	public int timer { get; set; }
 	public int steadiness { get; set; default = 1; }
+	public bool volume_keys { get; set; }
 
 	private string path = Path.build_filename (Environment.get_user_config_dir (), "camera-ppp.ini");
 
@@ -17,6 +18,7 @@ public class CameraPpp.Settings : Object {
 			details = f.get_boolean ("camera", "details");
 			timer = f.get_integer ("camera", "timer").clamp (0, 2);
 			steadiness = f.get_integer ("camera", "steadiness").clamp (0, 2);
+			volume_keys = f.get_boolean ("camera", "volume-keys"); /* new keys last: an older file ends the reading here */
 		} catch (Error e) {
 			/* first start */
 		}
@@ -34,6 +36,7 @@ public class CameraPpp.Settings : Object {
 		f.set_boolean ("camera", "details", details);
 		f.set_integer ("camera", "timer", timer);
 		f.set_integer ("camera", "steadiness", steadiness);
+		f.set_boolean ("camera", "volume-keys", volume_keys);
 		try {
 			DirUtils.create_with_parents (Environment.get_user_config_dir (), 0700);
 			f.save_to_file (path);

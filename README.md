@@ -58,6 +58,7 @@ Set `PPP_HOST=user@phone` first.
 - `deploy.sh`: copy to the phone, build, install into ~/.local
 - `tools/t.sh`: develop the recorded lab bursts on the computer
 - `tools/video.sh`: record on the phone and check the film; `tools/collect.sh`: screenshots of all modes
+- `tools/ui-shots.sh`: the interface on the computer around a camera that is not there, pictures standing and lying; why the controls are as they are: `docs/ux-research.md`
 - `tools/test-stress.sh` (phone): switch cameras and modes, close with photos in the queue
 
 ## Measured on the phone (21 Dec 2026)
