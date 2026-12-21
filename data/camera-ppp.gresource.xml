@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources><gresource prefix="/ru/toxblh/CameraPPP">
+<file>style.css</file>
+<file preprocess="xml-stripblanks">icons/scalable/actions/ppp-flash-symbolic.svg</file>
+<file preprocess="xml-stripblanks">icons/scalable/actions/ppp-timer-symbolic.svg</file>
+</gresource></gresources>

@@ -1,0 +1,79 @@
+/* Shared by camera.c (RAW photo pipeline) and video.c (hardware ISP pipeline). */
+#pragma once
+#define _GNU_SOURCE
+#include "camera.h"
+#include "process.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <linux/media.h>
+#include <linux/v4l2-subdev.h>
+#include <linux/videodev2.h>
+#include <epoxy/egl.h>
+#include <epoxy/gl.h>
+#include <gio/gio.h>
+
+typedef struct Video Video;
+typedef struct {
+	const char *sensor; const PppEngine *eng; gboolean front;
+	int w, h, ox, oy;       /* RAW size, and the first red pixel of the developed area */
+	guint32 mbus, fourcc; int vblank_min, margin;
+	int vw, vh;             /* sensor mode for video */ int sw, sh; /* stabilisation canvas the ISP scales to */
+	int focal, fnumber;     /* 1/100 mm, 1/10 */
+} Model;
+#define NBUF 24
+#define HOLD 12                 /* finished frames kept for an instant shot */
+#define BURST 8
+#define CAPTURE V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+#define FOCUS_MIN 60
+#define FOCUS_MAX 700
+#define PD_STEP 62.f            /* lens steps per pixel of phase shift */
+#define PD_GOOD .14f
+#define NOISE_FLOOR 1.5f
+
+typedef struct { guint8 *map; size_t len; int fd; float us, gain; int focus; guint seq; gboolean steady; float mean; } Buf;
+typedef struct { guint8 *f[32]; int n, target; gboolean dark; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; } Shot;
+
+struct _PppCamera {
+	const Model *m; int w, h; gboolean video; Video *v; int pfd;
+	int vfd, sfd, lfd, stride; double line_us; Buf b[NBUF]; int nb;
+	GThread *thread; GMutex lock; gint quit;
+	/* everything below is guarded by lock */
+	int held[NBUF], nheld; int nfrozen; guint seq; char *failure;
+	float us, gain, tus, tgain, tev; int settle;       /* exposure now, and frames until it is on the sensor */
+	float mean, level;                            /* brightness of the newest frame, and its slow average */ float rg, bg, white;                          /* light estimate, 97th percentile for display */
+	float roix, roiy; gboolean tapped; gint64 tap_until;
+	PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float sbest; int sbestpos; float pd, pdconf;
+	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain;
+	guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
+	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev;
+	PppQuick quick; gpointer quick_data;
+	/* GL */
+	guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
+};
+
+
+#define FAIL(...) do { g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno), __VA_ARGS__); return FALSE; } while (0)
+int ppp_set_ctrl(int fd, guint id, int v);
+int ppp_get_ctrl(int fd, guint id);
+gboolean ppp_setup(PppCamera *c, GError **error);
+void ppp_expose(PppCamera *c, float us, float gain);
+void ppp_program(float ev, float tmax, float *us, float *gain);
+float ppp_slide(const guint16 *a, const guint16 *b, int n, int range, int *sure);
+void ppp_lens(PppCamera *c, int pos);
+guint ppp_program_gl(const char *vs, const char *fs, GError **error);
+extern const char *PPP_VS;
+/* video.c */
+gboolean ppp_video_start(PppCamera *c, GError **error);
+gpointer ppp_video_run(gpointer c);
+gboolean ppp_video_render(PppCamera *c, int w, int h, GError **error);
+void ppp_video_release_gl(PppCamera *c);
+void ppp_video_free(PppCamera *c);
+void ppp_video_focus(PppCamera *c);

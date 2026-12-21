@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Camera-PPP
+GenericName=Camera
+GenericName[ru]=Камера
+Comment=Computational photography for the PinePhone Pro
+Comment[ru]=Вычислительная фотография для PinePhone Pro
+Exec=@bindir@/camera-ppp
+Icon=ru.toxblh.CameraPPP
+Categories=GTK;GNOME;AudioVideo;Photography;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

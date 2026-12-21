@@ -1,0 +1,41 @@
+/* Burst merge and development for IMX258 RAW frames (8-bit RGGB, 4208x3120). */
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct {
+	double gain;            /* analogue gain of every frame */
+	double wb_r, wb_b;      /* 0: estimate from the reference frame */
+	double ev;              /* brightness, stops */
+} PppShot;
+
+typedef struct {
+	int used, reference;
+	double shake;           /* largest frame-to-reference shift, sensor pixels */
+	double ms_align, ms_merge, ms_finish, ms_total;
+	double wb_r, wb_b;
+} PppReport;
+
+/* One per sensor. process.c is compiled for each of them, so sizes stay constants inside. */
+typedef struct {
+	int w, h;               /* area that is developed */
+	int out_w, out_h;       /* size of the photo */
+	/* frames (w*h samples each) are modified. rgb: out_w*out_h*3. Returns 0 on success. */
+	int (*develop)(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, PppReport *rep);
+	/* red/green and blue/green of the light source, from sparse RAW samples */
+	void (*estimate_light)(const uint8_t *raw, int stride, int bytes_per_sample, float *rg, float *bg);
+	/* the same from 64x48 means of r,g,b in sensor units (0..255, black removed) */
+	void (*light_from_cells)(const float cells[48 * 64][3], float *rg, float *bg);
+	/* 3x3 colour matrix (row major) and white balance gains for a light source */
+	void (*color)(float rg, float bg, float m[9], float gains[3]);
+	const float *(*lens_table)(int channel);   /* 17x17 */
+	float lamp[2];
+	/* sorted sample positions (y*w+x) found by dark calibration on this very phone */
+	void (*set_defects)(const unsigned *list, int n);
+	float black, noise;     /* black level; shot noise per unit of gain */
+} PppEngine;
+extern const PppEngine ppp_rear, ppp_front;
+#ifdef __cplusplus
+}
+#endif
