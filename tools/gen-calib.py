@@ -21,6 +21,8 @@ F = [a for a in yaml.safe_load(open(os.path.dirname(__file__) + '/ov8858.yaml'))
 for name, ct in (('WARM', 2856), ('DAY', 6504)):
     s = min(F, key=lambda s: abs(s['ct'] - ct)); t = np.stack([np.array(s['r']), (np.array(s['gr']) + s['gb']) / 2, np.array(s['b'])]) / 1024
     o.write('static const float CAL_FRONT_%s[3][289] = {%s};\n' % (name, ',\n'.join('{%s}' % f(q) for q in t)))
+y = np.load(os.path.dirname(__file__) + '/screen.npz')  # tools/chart: this phone in front of a D65 display
+o.write('static const float CAL_DAY[9] = {%s};\nstatic const float CAL_WHITE_DAY[2] = {%s};\n' % (f(y['M']), f(y['white'][[0, 2]])))
 q = np.load(os.path.dirname(__file__) + '/front.npz')
 o.write('static const float CAL_FRONT_M[9] = {%s};\nstatic const float CAL_FRONT_SHADE[4] = {%s};\n' % (f(q['M']), f(q['shade'])))
 d = np.load(L + '/defects.npy')

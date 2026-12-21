@@ -116,8 +116,8 @@ static void movement(PppCamera *c, const Buf *b, double ms)
 }
 static void meter(PppCamera *c, Buf *b)
 {
-	int hist[256] = { 0 }, n = 0; double roi = 0; int rn = 0; guint8 row[4208 * 2]; int rx = c->roix * c->w, ry = c->roiy * c->h;
-	for (int y = 48; y < c->h - 48; y += 48) { memcpy(row, b->map + (size_t) y * c->stride, c->w * 2); for (int x = 49; x < c->w - 48; x += 16) { int v = row[2 * x]; hist[v]++; n++; if (ABS(x - rx) < c->w / 10 && ABS(y - ry) < c->h / 10) { roi += v; rn++; } } }
+	int hist[256] = { 0 }, other[2][256] = { { 0 } }, n = 0; double roi = 0; int rn = 0; guint8 row[4208 * 2]; int rx = c->roix * c->w, ry = c->roiy * c->h;
+	for (int y = 48; y < c->h - 48; y += 48) { memcpy(row, b->map + (size_t) y * c->stride, c->w * 2); for (int x = 49; x < c->w - 48; x += 16) { int v = row[2 * x]; hist[v]++; n++; other[0][row[2 * (x - 1)]]++; if (y + 1 < c->h) other[1][b->map[(size_t) (y + 1) * c->stride + 2 * x]]++; if (ABS(x - rx) < c->w / 10 && ABS(y - ry) < c->h / 10) { roi += v; rn++; } } }
 	int a = 0, q = 255, w = 255; while (q > c->m->eng->black + 2 && (a += hist[q]) < n / 100) q--; a = 0; while (w > c->m->eng->black + 2 && (a += hist[w]) < n * 3 / 100) w--;
 	/* Exposure and gain reach the sensor in different frames, lamps pulse: show every
 	 * frame at a slowly moving common brightness instead of its own. */
@@ -125,6 +125,8 @@ static void meter(PppCamera *c, Buf *b)
 	if (c->level <= 0) { c->level = b->mean; c->white = (w - c->m->eng->black) / 239.f; } c->level += (c->settle ? .04f : .12f) * (b->mean - c->level);
 	if (!c->settle) c->white += .12f * ((w - c->m->eng->black) / 239.f * c->level / b->mean - c->white);
 	if (c->settle || (c->want && (c->want->n || c->want->fixed))) return;
+	/* a red or blue thing must not clip either */
+	for (int k = 0; k < 2; k++) { int z = 255; a = 0; while (z > q && (a += other[k][z]) < n / 100) z--; q = MAX(q, z); }
 	float f = q >= 250 ? .45f : .66f * 239 / MAX(q - c->m->eng->black, 1.5f);
 	if (c->tapped && rn) { float m = MAX(roi / rn - c->m->eng->black, .5f), g = .36f * 239 / m; f = CLAMP(g, f * .4f, f * 2.5f); }
 	/* the total stays while brightness is right, but its split follows the hand */

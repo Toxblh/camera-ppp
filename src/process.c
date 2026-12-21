@@ -32,6 +32,7 @@
 #define NOISE_A .045f           /* shot noise: var = A*gain*signal + B(gain), in DN */
 #define SHADE CAL_FRONT_SHADE
 #define MATRIX CAL_FRONT_M
+#define MATRIX_DAY CAL_FRONT_M
 /* colour response against the rear sensor: light estimates are kept in rear terms */
 #define SEE_R 1.13f
 #define SEE_B 1.14f
@@ -47,6 +48,7 @@
 #define NOISE_A .185f
 #define SHADE CAL_SHADE
 #define MATRIX CAL_M
+#define MATRIX_DAY CAL_DAY
 #define SEE_R 1.f
 #define SEE_B 1.f
 #define GAIN_R 1.f
@@ -184,28 +186,28 @@ static void color(float rg, float bg, float m[9], float g[3])
 {
 	/* keep some of the warmth of lamp light, as the reference phone does */
 	float warm = CLAMP(1 - (.80f - rg) / .2f, 0.f, 1.f);
-	memcpy(m, MATRIX, sizeof MATRIX); g[0] = (1 + .09f * warm) / (rg * GAIN_R); g[1] = 1; g[2] = (1 - .09f * warm) / (bg * GAIN_B);
+	for (int i = 0; i < 9; i++) m[i] = MATRIX[i] * warm + MATRIX_DAY[i] * (1 - warm); g[0] = (1 + .09f * warm) / (rg * GAIN_R); g[1] = 1; g[2] = (1 - .09f * warm) / (bg * GAIN_B);
 }
 
 static void light_from_cells(const float cells[48 * 64][3], float *orr, float *obb)
 {
-	/* plausible lights lie on a line in log(r/g), log(b/g) between lamp and shade */
-	const float ax = logf(.86f), ay = logf(.35f), bx = logf(.43f), by = logf(.72f), dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy;
+	/* plausible lights lie on a bent line in log(r/g), log(b/g): lamp, daylight (measured), shade */
+	const float P[3][2] = { { logf(.86f), logf(.35f) }, { logf(CAL_WHITE_DAY[0]), logf(CAL_WHITE_DAY[1]) }, { logf(.48f), logf(.90f) } }; float len[2], all; for (int i = 0; i < 2; i++) len[i] = hypotf(P[i+1][0] - P[i][0], P[i+1][1] - P[i][1]); all = len[0] + len[1];
 	double hist[64] = { 0 }; lens_table(0);
 	for (int cy = 1; cy < 48; cy++) for (int cx = 1; cx < 64; cx++) {
 		float s[3]; memcpy(s, cells[cy * 64 + cx], sizeof s); int li = (cy * 16 / 48) * 17 + cx * 16 / 64;
 		for (int c = 0; c < 3; c++) s[c] *= g_lsc[c][li];
 		s[0] /= SEE_R; s[2] /= SEE_B; if (s[1] < 4 || s[0] < 1 || s[2] < 1) continue;
-		float u = logf(s[0] / s[1]) - ax, v = logf(s[2] / s[1]) - ay, t = (u * dx + v * dy) / L2, d2 = (u - t * dx) * (u - t * dx) + (v - t * dy) * (v - t * dy);
-		if (t < -.1f || t > 1.1f) continue;
-		double w = exp(-d2 / (2 * .07 * .07)) * sqrtf(MIN(s[1], 120.f));
+		float u = logf(s[0] / s[1]), v = logf(s[2] / s[1]), t = 0, d2 = 1e9;
+		for (int i = 0; i < 2; i++) { float dx = P[i+1][0] - P[i][0], dy = P[i+1][1] - P[i][1], q = ((u - P[i][0]) * dx + (v - P[i][1]) * dy) / (len[i] * len[i]), z = CLAMP(q, 0.f, 1.f), ex = u - P[i][0] - z * dx, ey = v - P[i][1] - z * dy, e = ex * ex + ey * ey; if (e < d2) { d2 = e; t = ((i ? len[0] : 0) + z * len[i]) / all; } }
+		double w = exp(-d2 / (2 * .08 * .08)) * sqrtf(MIN(s[1], 120.f));
 		float p = CLAMP(t, 0.f, 1.f) * 63; int i = (int) p; hist[i] += w * (1 - (p - i)); if (i < 63) hist[i + 1] += w * (p - i);
 	}
 	double best = -1, sm[64]; int bi = 10;
 	for (int i = 0; i < 64; i++) { sm[i] = 0; for (int j = -5; j <= 5; j++) if (i + j >= 0 && i + j < 64) sm[i] += hist[i + j] * (6 - abs(j)); if (sm[i] > best) { best = sm[i]; bi = i; } }
 	double a = 0, b = 1e-6; for (int j = -7; j <= 7; j++) if (bi + j >= 0 && bi + j < 64) { a += hist[bi + j] * (bi + j); b += hist[bi + j]; }
 	float t = best > 1 ? a / b / 63 : .15f;
-	*orr = expf(ax + t * dx); *obb = expf(ay + t * dy);
+	float at = t * all; int i = at > len[0]; if (i) at -= len[0]; at /= len[i]; *orr = expf(P[i][0] + at * (P[i+1][0] - P[i][0])); *obb = expf(P[i][1] + at * (P[i+1][1] - P[i][1]));
 }
 static void estimate_light(const uint8_t *raw, int stride, int bps, float *orr, float *obb)
 {
