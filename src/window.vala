@@ -51,6 +51,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private uint tick;
 	private uint count_source;
 	private bool landscape;
+	private uint awake;
 
 	public Window (Gtk.Application app) {
 		Object (application: app, title: "Camera-PPP", default_width: 360, default_height: 720);
@@ -319,7 +320,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	/* photo and video use the sensor in different ways */
 	private void restart () {
 		stop ();
-		start ();
+		if (!suspended)
+			start ();
 	}
 
 	private void show_zoom (double z) {
@@ -457,6 +459,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private void stop () {
 		cancel_countdown ();
 		torch.active = false;
+		if (camera == null)
+			return;
 		if (camera.get_recorded () >= 0)
 			film ();
 		view.release ();
@@ -539,6 +543,9 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private void film () {
 		if (camera.get_recorded () >= 0) {
 			shutter.remove_css_class ("recording");
+			if (awake != 0)
+				application.uninhibit (awake);
+			awake = 0;
 			modes.sensitive = flip.sensitive = levels.sensitive = true;
 			camera.stop_recording ((p, error, seconds, frames) => {
 				if (error != null)
@@ -558,6 +565,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 			return;
 		}
 		buzz ();
+		awake = application.inhibit (this, Gtk.ApplicationInhibitFlags.IDLE, "Идёт запись видео");
 		shutter.add_css_class ("recording");
 		modes.sensitive = flip.sensitive = levels.sensitive = false;
 	}
