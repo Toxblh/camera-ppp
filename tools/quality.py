@@ -19,6 +19,10 @@ the original a*/b* noise and allows up to 10% higher L* noise. It also
 checks for new violet pixels in the socket crops and increased magnitude
 of the mean a*/b* vector below L*=15 in hand10. Only the original engine
 gets hand10 truncated to bytes, since it has no native 10-bit mode.
+Fine L p95 is the 95th percentile over 90x90 blocks of the standard deviation
+of L minus a Gaussian of sigma 1.5: mostly the steepness of strong edges.
+Mosaic L is the grain left at the frequencies of the colour mosaic. Halo
+is the overshoot of an isolated step beyond its own plateaus, in L.
 The compact synthetic build changes dimensions only. Fix the reference to frame
 zero for comparisons, use normal reference selection for full-size timings.
 No images are written. The baseline is compiled from git, never checked out.
@@ -294,13 +298,16 @@ def step_metrics(rgb,display):
     lab = cv2.cvtColor(rgb.astype('f')/255,cv2.COLOR_RGB2LAB)
     flat = lab[202:263,48:222].std(axis=(0,1))
     clean = cv2.cvtColor(display.astype('f')/255,cv2.COLOR_RGB2LAB)
-    # Subtract the clean profile, then compare the shoulders to the
-    # plateaus. Average along the edge so random grain is not a halo.
-    e = (lab-clean)[202:263,:,0].mean(axis=0)
-    x = 320-48
-    dark = e[x-18:x-12].mean()-e[x-7:x-2].mean()
-    light = e[x+2:x+7].mean()-e[x+12:x+18].mean()
-    return flat, max(dark,light,0.)
+    # Overshoot of the row-averaged L profile beyond its own plateaus on
+    # either side of the step. A steeper edge is not a halo, a rim is.
+    # The clean render gives the bias of the measure (blur tail, tone base).
+    def rim(image):
+        e = image[202:263,:,0].mean(axis=0)
+        x = 320-48
+        dark = e[x-18:x-12].mean()-e[x-10:x].min()
+        light = e[x:x+10].max()-e[x+12:x+18].mean()
+        return max(dark,light)
+    return flat, rim(lab)-rim(clean)
 
 
 def evaluate(tag, linear, rgb, truth, display, motion):
@@ -508,6 +515,23 @@ def black_from_phase(frames):
             print(f'hand10 {10-shift}-bit phase slope {slope:.3f}, estimated black {intercept/(1-slope):.2f}')
 
 
+def carrier(l):
+    """RMS of L within .06 cycles of half a cycle per pixel on either axis,
+    where a static burst leaves the pattern of the mosaic: 95th percentile
+    of 128x128 tiles. Optics pass almost nothing there, so it is all artefact
+    and grain.
+    """
+    t = 128
+    win = np.outer(np.hanning(t),np.hanning(t)).astype('f')
+    f = abs(np.fft.fftfreq(t))
+    mask = (f[:,None]>.44)|(f[None,:]>.44)
+    h,w = np.array(l.shape)//t
+    tiles = l[:h*t,:w*t].reshape(h,t,w,t).transpose(0,2,1,3)
+    z = np.fft.fft2((tiles-tiles.mean(axis=(2,3),keepdims=True))*win)
+    power = (abs(z)**2*mask).sum(axis=(2,3))/(t*t*(win**2).sum())
+    return np.percentile(np.sqrt(power),95)
+
+
 def display_metrics(name, rgb):
     lab = cv2.cvtColor(rgb.astype('f')/255, cv2.COLOR_RGB2LAB)
     hp = lab - cv2.GaussianBlur(lab,(0,0),8)
@@ -520,7 +544,7 @@ def display_metrics(name, rgb):
     fine = l - cv2.GaussianBlur(l,(0,0),1.5)
     fine = fine[90:(h+1)*90,90:(w+1)*90].reshape(h,90,w,90)
     texture = np.percentile(fine.std(axis=(1,3)),95)
-    print('flat Lab',noise.round(3),f'fine L p95 {texture:.3f}',end=' ')
+    print('flat Lab',noise.round(3),f'fine L p95 {texture:.3f} mosaic L p95 {carrier(l):.3f}',end=' ')
     tint = 0.
     counts = []
     if name == 'hand10':
