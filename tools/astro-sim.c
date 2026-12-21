@@ -4,6 +4,9 @@
  *                                               RUNS (comma list of astro,plain,single,nearest,norej,nohot,nok1,list,allsky,nograd,
  *                                               dark: with a dark calibration made here first),
  *                                               POLE (1: the celestial pole near the picture centre), NOGROUND (1: sky all over),
+ *                                               CITY (1: no sky at all: a dark wall, lit windows from dim to five times over
+ *                                               saturation, a red neon sign, door lights; also writes OUT_PREFIX-lights.pgm:
+ *                                               1 window well below saturation, 2 every colour saturated, 3 neon, 4 in between),
  *                                               GLOW (sky brightness against the suburban default; .1 is a dark site),
  *                                               BUMP (frame from which the stars sit 9 px aside: a test of finding them again, the ground stays), CLOUD (frame, 12 frames without stars)
  * Build: clang -O3 -ffast-math -std=gnu11 -w -o astro-sim tools/astro-sim.c src/astro.c src/darkcal.c -lm
@@ -99,8 +102,18 @@ int main(int argc, char **argv)
 	float *hill = malloc(W * sizeof *hill); memcpy(hill, top, W * sizeof *hill);
 	for (int t = 0; t < 26; t++) { double cx = rnd() * W, hgt = (.02 + .07 * rnd()) * H, wd = (.008 + .016 * rnd()) * W; for (int x = MAX(0, (int) (cx - wd)); x < MIN(W, (int) (cx + wd)); x++) { double u = 1 - fabs(x - cx) / wd, v = top[x] - hgt * pow(u, .7) * (.8 + .2 * sin(x * .9)) ; if (v < top[x]) top[x] = v; } }
 	for (int x = 0; x < W; x++) top[x] += 3 * (rnd() - .5);
+	const int city = getenv("CITY") != NULL; uint8_t *lights = city ? calloc(n, 1) : NULL;
+	if (city) { /* windows: half in neutral light, half in lamp light, crossed by dark bars */
+		const double KD = .688 * GAIN, clip = 1023 - 64.4;
+		for (size_t k = 0; k < n; k++) { int x = k % W, y = k / W; gmask[k] = 1; base[k] = (.25 * (1 + .4 * sin(x / 9.0) * sin(y / 7.0)) * (cfa(x, y) == 0 ? .8 : cfa(x, y) == 2 ? .5 : 1) * vignette(x, y) + .02) * EXPO; }
+		for (int t = 0; t < 90; t++) { int ww = (.008 + .02 * rnd()) * W, wh = (.012 + .03 * rnd()) * H, x0 = rnd() * (W - ww), y0 = rnd() * (H - wh), warm = t & 1, neon = t >= 86; double lvl = 60 * pow(10, rnd() * 2.2) * EXPO, col[3] = { warm ? .86 : .59, 1, warm ? .35 : .70 };
+			if (neon) { lvl = 2500 * EXPO; col[0] = 1.6; col[1] = .12; col[2] = .08; ww *= 3; wh /= 3; }
+			for (int y = y0; y < y0 + wh; y++) for (int x = x0; x < x0 + ww; x++) { size_t k = (size_t) y * W + x; double bar = !neon && ((x - x0) % 24 < 3 || (y - y0) % 32 < 3) ? .15 : 1, v = vignette(x, y); base[k] = lvl * bar * col[cfa(x, y)] * v + .02 * EXPO;
+				double lo = lvl * bar * v * KD * MIN(col[0], MIN(col[1], col[2])), hi = lvl * bar * v * KD * MAX(col[0], MAX(col[1], col[2])); lights[k] = bar < 1 ? 0 : neon ? 3 : hi < .5 * clip ? 1 : lo > 1.15 * clip ? 2 : 4; } }
+		for (int t = 0; t < 12; t++) { float f = 4e5 * EXPO, rgb[3] = { f * .86f, f, f * .35f }; splat(base, rnd() * W, rnd() * H, rgb, 0); }
+		snprintf(name, sizeof name, "%s-lights.pgm", out); FILE *lf = fopen(name, "wb"); fprintf(lf, "P5 %d %d 4\n", W, H); fwrite(lights, 1, n, lf); fclose(lf); }
 	int hx0 = .55 * W, hx1 = .70 * W, hy0 = .80 * H, hy1 = .93 * H;   /* the house wall */
-	for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { size_t k = (size_t) y * W + x; int c = cfa(x, y); double v = vignette(x, y), e;
+	for (int y = 0; y < H && !city; y++) for (int x = 0; x < W; x++) { size_t k = (size_t) y * W + x; int c = cfa(x, y); double v = vignette(x, y), e;
 		if (y >= top[x] && !getenv("NOGROUND")) { gmask[k] = 1; double tex = 1 + .45 * sin(x / 5.3) * sin(y / 6.1) + .25 * sin(x / 17.0 + y / 23.0); e = .10 * tex;
 			if (x >= hx0 && x < hx1 && y >= hy0 && y < hy1) { /* lit wall: bars of 8, 6 and 4 px, tilted a little, and a dark window */
 				double u = x + .08 * y; int zone = (x - hx0) * 4 / (hx1 - hx0); double per = zone == 0 ? 8 : zone == 1 ? 6 : zone == 2 ? 4 : 0; e = 2.2; if (per > 0 && y < (hy0 + hy1) / 2) e = 2.2 * (1 + .6 * (fmod(u, per) < per / 2 ? 1 : -1)); if (zone == 3 && y > hy0 + 40 && y < hy1 - 40 && x > hx0 + (hx1 - hx0) * 7 / 8 - 60 && x < hx0 + (hx1 - hx0) * 7 / 8 + 60) e = .15; }
@@ -109,7 +122,7 @@ int main(int argc, char **argv)
 		e = e * v + .02 + 1.5 * exp(-hypot(W - x, H - y) / (.07 * W));   /* dark current and amplifier glow */
 		base[k] = e * EXPO; }
 	fprintf(truth, "house %d %d %d %d\nglow_e_per_s .6 horizon_gain 3\n", hx0, hy0, hx1, hy1);
-	float lamp_rgb[3] = { 2000 * EXPO * .9, 2000 * EXPO, 2000 * EXPO * .4 }; double lampx = .3 * W + .37, lampy = top[(int) (.3 * W)] + .05 * H + .21; splat(base, lampx, lampy, lamp_rgb, 0); fprintf(truth, "lamp %.2f %.2f\n", lampx, lampy);
+	float lamp_rgb[3] = { 2000 * EXPO * .9, 2000 * EXPO, 2000 * EXPO * .4 }; double lampx = .3 * W + .37, lampy = top[(int) (.3 * W)] + .05 * H + .21; if (!city) splat(base, lampx, lampy, lamp_rgb, 0); fprintf(truth, "lamp %.2f %.2f\n", lampx, lampy);
 	int nhot = n / 5000; unsigned *hot = malloc(nhot * sizeof *hot), *list = malloc(nhot * sizeof *list); int nlist = 0; double *hotr = malloc(nhot * sizeof *hotr);
 	for (int i = 0; i < nhot; i++) { unsigned k = (unsigned) (rnd() * n); hotr[i] = rnd() * 2.6; double rate = 5 * pow(10, hotr[i]); base[k] += rate * EXPO; hot[i] = k; if (i & 1) list[nlist++] = k; fprintf(truth, "hot %u %u %.1f %d\n", k % W, k / W, rate * EXPO * .688 * GAIN, i & 1); }
 	/* stars over a cap that covers the field and its drift */
@@ -140,10 +153,10 @@ int main(int argc, char **argv)
 	for (int fr = 0; fr < frames; fr++) {
 		double t = fr * dt + EXPO / 2, R[9], ox = 0, oy = 0; axis_rot(t, R); if (bump >= 0 && fr >= bump) { ox = 9; oy = -6; }
 		memcpy(e, base, n * sizeof *e);
-		if (!(cloud >= 0 && fr >= cloud && fr < cloud + 12)) for (int i = 0; i < nstars; i++) { const SimStar *s = &stars[i]; double r[3], x, y; for (int k = 0; k < 3; k++) r[k] = R[k * 3] * s->ray[0] + R[k * 3 + 1] * s->ray[1] + R[k * 3 + 2] * s->ray[2];
+		if (!city && !(cloud >= 0 && fr >= cloud && fr < cloud + 12)) for (int i = 0; i < nstars; i++) { const SimStar *s = &stars[i]; double r[3], x, y; for (int k = 0; k < 3; k++) r[k] = R[k * 3] * s->ray[0] + R[k * 3 + 1] * s->ray[1] + R[k * 3 + 2] * s->ray[2];
 			if (!project(r, ox, oy, &x, &y) || x < -8 || y < -8 || x > W + 8 || y > H + 8) continue; float f = s->flux * EXPO, rgb[3] = { f * s->rg, f, f * s->bg }; splat(e, x, y, rgb, 1); }
-		double ts = fr * dt - sat_t0; if (ts >= 0 && ts < 8) for (double u = 0; u < EXPO; u += .25 / 40) { float f = 1e4 * pow(10, -.4 * -1.5) * .25 / 40, rgb[3] = { f * .6f, f, f * .7f }; splat(e, .2 * W + 34.6 * (ts + u), .15 * H + 20.0 * (ts + u), rgb, 1); }
-		double tp = fr * dt - pl_t0; if (tp >= 0 && tp < 40) for (double u = 0; u < EXPO; u += .25 / 6) { float f = 1e4 * pow(10, -.4 * 1.0) * .25 / 6 * (fr % 3 == 0 ? 5 : 1), rgb[3] = { f * .9f, f * .7f, f * .5f }; splat(e, .7 * W - 5.2 * (tp + u), .1 * H + 3.0 * (tp + u), rgb, 1); }
+		double ts = fr * dt - sat_t0; if (!city && ts >= 0 && ts < 8) for (double u = 0; u < EXPO; u += .25 / 40) { float f = 1e4 * pow(10, -.4 * -1.5) * .25 / 40, rgb[3] = { f * .6f, f, f * .7f }; splat(e, .2 * W + 34.6 * (ts + u), .15 * H + 20.0 * (ts + u), rgb, 1); }
+		double tp = fr * dt - pl_t0; if (!city && tp >= 0 && tp < 40) for (double u = 0; u < EXPO; u += .25 / 6) { float f = 1e4 * pow(10, -.4 * 1.0) * .25 / 6 * (fr % 3 == 0 ? 5 : 1), rgb[3] = { f * .9f, f * .7f, f * .5f }; splat(e, .7 * W - 5.2 * (tp + u), .1 * H + 3.0 * (tp + u), rgb, 1); }
 		enum { NT = 8 }; pthread_t th[NT]; NoiseJob nj[NT]; for (int k = 0; k < NT; k++) { nj[k] = (NoiseJob) { e, raw, (rng_s ^ (0x9E3779B97F4A7C15ull * (fr * NT + k + 1))) | 1, (H / NT * k) & ~1, k == NT - 1 ? H : (H / NT * (k + 1)) & ~1 }; pthread_create(&th[k], NULL, noise_rows, &nj[k]); } for (int k = 0; k < NT; k++) pthread_join(th[k], NULL);
 		if (fr == 0 && getenv("DUMP")) { snprintf(name, sizeof name, "%s-frame0.raw", out); FILE *o = fopen(name, "wb"); fwrite(raw, 2, n, o); fclose(o); }
 		for (int k = 0; k < nr; k++) { if (single[k] && fr) continue; memcpy(copy, raw, n * 2); astro_add(eng[k], copy, EXPO, GAIN); }

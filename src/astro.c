@@ -24,7 +24,8 @@
  * through smooth cells of slowly changing level; a silhouette, a lit wall or any standing texture ends it. Ground cells
  * give nothing to the sky sum, so trees do not smear into the sky as it turns behind them.
  * Hot pixels: those of the dark calibration, and those that stand alone in the ground sum (a star always lights its
- * neighbours through the lens, a hot pixel never does), are replaced in every frame before it is added.
+ * neighbours through the lens, a hot pixel never does), are replaced in every frame before it is added. Lights are not
+ * hot pixels: nothing at or beside a saturated sample is marked, nor anything that adds less than 30 % to a lit place.
  * Satellites and planes: a sample far above what its place has shown so far is left out of the sky sum.
  * At the end the sky gets a smooth cubic surface fitted to its background and most of the gradient taken out, keeping the
  * general level, the two are joined along the fine outline of the ground, and one tone curve is applied to both.
@@ -79,6 +80,7 @@ struct Astro {
 	double ms_last, ms_sum;
 	double seconds, eg;         /* time on the sky since the first frame; sum of exposure * gain */
 	float *glow;
+	float matrix[9], lens[3][289];
 	float sky_part;
 	int finished;
 };
@@ -205,11 +207,16 @@ static void repair_phase(void *ctx, int y0, int y1)
 typedef struct { Astro *a; unsigned *found; int nfound, cap; pthread_mutex_t lock; } HotJob;
 static void hot_rows(void *ctx, int y0, int y1)
 {
-	HotJob *j = ctx; Astro *a = j->a; const int w = a->w, h = a->h; const float n = a->n, bl = a->o.black * n, k2 = 30;
+	HotJob *j = ctx; Astro *a = j->a; const int w = a->w, h = a->h; const float n = a->n, bl = a->o.black * n, k2 = 30, sat = .8f * (1023 - a->o.black) * n;
 	for (int y = MAX(y0, 3); y < MIN(y1, h - 3); y++) { const float *r = a->gsum + (size_t) y * w;
 		for (int x = 3; x < w - 3; x++) {
 			float p = r[x], m4 = MAX(MAX(r[x - 2], r[x + 2]), MAX(r[x - 2 * w], r[x + 2 * w])); if (p <= m4) continue;
 			float bg = RINGF(r + x, w), ex = p - bg, var = (a->nb * n + a->na * MAX(bg - bl, 0.f)); if (ex * ex < k2 * var) continue;   /* sums: variance grows with n */
+			/* On a lit wall the sum of many frames is so clean that fine detail, the edge of a window, a glint would all pass
+			 * the noise test. A hot pixel adds its own charge whatever the light: where that is under 30 % of the light it is
+			 * not worth a mark. And nothing is judged next to saturated samples or in bright surroundings. */
+			if (ex < .3f * (bg - bl)) continue;
+			if (MAX(MAX(r[x - 1], r[x + 1]), MAX(r[x - w], r[x + w])) - bl > sat || bg - bl > .5f * sat) continue;   /* the pixel itself may well be full: the worst hot pixels are */
 			float lim = .15f * ex + 2.5f * sqrtf(var), mx = -1e30f; const int o[4] = { -1, 1, -w, w };
 			for (int q = 0; q < 4; q++) { const float *t = r + x + o[q]; mx = MAX(mx, *t - RINGF(t, w)); }
 			if (mx > lim) continue;
@@ -504,6 +511,7 @@ Astro *astro_new(int w, int h, const AstroOptions *opt)
 	if (o->noise_a <= 0) { o->noise_a = .688f; o->noise_b = .64f; o->noise_c = 1.68f; }
 	if (!o->lens[0] && !o->lens[1] && !o->lens[2] && w == 4208 && h == 3120 && !(o->flags & ASTRO_NO_LENS)) for (int c = 0; c < 3; c++) o->lens[c] = CAL_LSC_DAY[c];   /* the rear camera under a daylight-like sky */
 	if (o->wb_r <= 0) o->wb_r = 1 / CAL_WHITE_DAY[0]; if (o->wb_b <= 0) o->wb_b = 1 / CAL_WHITE_DAY[1]; if (!o->matrix) o->matrix = CAL_DAY;
+	memcpy(a->matrix, o->matrix, sizeof a->matrix); o->matrix = a->matrix; for (int c = 0; c < 3; c++) if (o->lens[c]) { memcpy(a->lens[c], o->lens[c], sizeof a->lens[c]); o->lens[c] = a->lens[c]; }   /* the caller's tables may change with the next photo */
 	a->k1 = o->k1; a->mw = (w + CELL - 1) / CELL; a->mh = (h + CELL - 1) / CELL; a->gw = a->mw + 1; a->gh = a->mh + 1;
 	size_t n = (size_t) w * h, q = (size_t) a->hw * a->hh; const int plain = o->flags & ASTRO_PLAIN;
 	/* w and h must be multiples of 16 for the cells: the sums are padded instead of every loop being guarded */
@@ -516,7 +524,7 @@ Astro *astro_new(int w, int h, const AstroOptions *opt)
 	if (!ok) { astro_free(a); return NULL; }
 	for (int i = 0; i < o->ndefects; i++) if (o->defects[i] < n) bad_add(a, o->defects[i]); a->nlist = a->nbad; o->defects = NULL;
 	if (o->glow && o->glow_w > 0 && o->glow_h > 0) { a->glow = malloc((size_t) o->glow_w * o->glow_h * sizeof(float)); if (a->glow) memcpy(a->glow, o->glow, (size_t) o->glow_w * o->glow_h * sizeof(float)); } o->glow = NULL;
-	mat_id(a->R); mat_id(a->Rvel); a->sky_part = plain ? 0 : 1; return a;
+	mat_id(a->R); mat_id(a->Rvel); a->sky_part = 0; return a;
 }
 void astro_free(Astro *a)
 {
@@ -580,7 +588,7 @@ static float surface(const double *c, float x, float y) { double b[10], p = 0; b
 typedef struct {
 	Astro *a; uint8_t *rgb; float *linear; float *gg;          /* green of the ground at every pixel */
 	uint8_t *fb; float *fs, *fg;                                           /* per cell: sky and ground level where the outline runs, else HOLE */
-	double poly[3][10]; float bg0[3], ped[3], gain; int have_sky;
+	double poly[3][10]; float bg0[3], ped[3], gain, clip; int have_sky;
 } Fin;
 
 static void norm_rows(void *ctx, int y0, int y1)
@@ -656,6 +664,17 @@ static void out_rows(void *ctx, int y0, int y1)
 				if (sw > 0) { v[0] = g + sr / sw; v[1] = g; v[2] = g + sb / sw; } else from_sum = 0;
 			}
 			if (!from_sum) { ground_rgb(a, f->gg, x, y, v); v[0] *= lens[x] * a->o.wb_r; v[1] *= lens[w + x]; v[2] *= lens[2 * w + x] * a->o.wb_b; }
+			{ /* A saturated sample knows only that there was more light than it holds. After white balance and lens gains the
+			   * clipped channels stand apart, red and blue above green: magenta. So, by the mean of the frames at each colour
+			   * site: where green comes near the clip level it is lifted to the lesser of red and blue at least (it cannot
+			   * have been less than neutral); where two of the three do, the pixel goes over to white. One channel alone at the
+			   * limit, a red neon tube, keeps its colour. */
+				const float clip = f->clip, r0 = v[0] / (lens[x] * a->o.wb_r), g0 = v[1] / lens[w + x], b0 = v[2] / (lens[2 * w + x] * a->o.wb_b), hi = MAX(r0, MAX(g0, b0)), lo = MIN(r0, MIN(g0, b0)), mid = r0 + g0 + b0 - hi - lo;
+				if (hi > .75f * clip) {
+					float tg = CLAMP((g0 - .75f * clip) / (.2f * clip), 0.f, 1.f), t = CLAMP((mid - .75f * clip) / (.2f * clip), 0.f, 1.f); tg = tg * tg * (3 - 2 * tg); t = t * t * (3 - 2 * t);
+					v[1] += (MAX(v[1], MIN(v[0], v[2])) - v[1]) * tg;
+					float top = MAX(v[0], MAX(v[1], v[2])); top += (MAX(top, 4 / f->gain) - top) * t; for (int c = 0; c < 3; c++) v[c] += (top - v[c]) * t; }
+			}
 			if (sky) { float X = 2.f * x / (w - 1) - 1; for (int c = 0; c < 3; c++) { float bg = ((pc[c][3] * X + pc[c][2]) * X + pc[c][1]) * X + pc[c][0]; v[c] += f->ped[c] - grad * bg - (1 - grad) * f->bg0[c]; } }
 			/* the ground moves with the general level of the sky, so that the two keep their relation; only the gradient is the sky's own */
 			else if (f->have_sky) for (int c = 0; c < 3; c++) v[c] += f->ped[c] - f->bg0[c];
@@ -730,7 +749,7 @@ int astro_finish(Astro *a, uint8_t *rgb, float *linear)
 		if (!f.have_sky) { if (!a->have_mask) { rows(a, mh, 1, cell_rows, a); float *u = malloc(N * sizeof *u); memcpy(u, a->cellv, N * sizeof *u); qsort(u, N, sizeof *u, cmp_f); p90 = u[N * 9 / 10]; free(u); } f.gain = MIN(.5f / MAX(p90, 1e-3f), .012f / sqrtf((a->nb + a->na * MAX(p90, 0.f)) / a->n)); }   /* as bright as the noise lets it be */
 		else if (p90 > 0) f.gain = MIN(f.gain, MAX(3.f / p90, .0030f / sigma / 8));
 	}
-	rows(a, h - 2 * a->o.crop, 1, out_rows, &f); ret = 0;
+	f.clip = 1023 - a->o.black; rows(a, h - 2 * a->o.crop, 1, out_rows, &f); ret = 0;
 out:
 	free(f.gg); free(f.fs); free(f.fg); free(f.fb); return ret;
 }
