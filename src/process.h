@@ -1,14 +1,15 @@
-/* Burst merge and development for IMX258 RAW frames (8-bit RGGB, 4208x3120). */
+/* Burst merge and development for RGGB RAW frames (the front sensor crop starts at odd x,y). */
 #pragma once
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
 typedef struct {
-	double gain;            /* analogue gain of every frame */
+	double gain;            /* gain in legacy DN units (rear 1 = 4x sensor gain) */
 	double wb_r, wb_b;      /* 0: estimate from the reference frame */
 	double ev;              /* brightness, stops */
 	int superres;           /* 2: develop the middle half of the frame on a grid twice as fine */
+	int bits;               /* 0 or 8: uint8_t, 10: native uint16_t with bits 0..9 populated */
 } PppShot;
 
 typedef struct {
@@ -24,7 +25,7 @@ typedef struct {
 	int out_w, out_h;       /* size of the photo */
 	/* frames (w*h samples each) are modified. rgb: out_w*out_h*3. Returns 0 on success. */
 	int (*develop)(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, PppReport *rep);
-	/* red/green and blue/green of the light source, from sparse RAW samples */
+	/* red/green and blue/green of the light source, from sparse RAW samples (1 byte: 8-bit, 2 bytes: 10-bit) */
 	void (*estimate_light)(const uint8_t *raw, int stride, int bytes_per_sample, float *rg, float *bg);
 	/* the same from 64x48 means of r,g,b in sensor units (0..255, black removed) */
 	void (*light_from_cells)(const float cells[48 * 64][3], float *rg, float *bg);
