@@ -38,6 +38,12 @@
 #define BLACK10 16.f
 #define NOISE_A .045f           /* shot noise: var = A*gain*signal + B(gain), in DN */
 #define SHADE CAL_FRONT_SHADE
+/* The fit behind CAL_FRONT_SHADE (tools/fit-front.py) had samples only where the reference photo overlaps the wide front
+ * view. Its dip of 3 % in the red at mid radius is real (a grey wall shows the ring without it), but past r2 = .52 the
+ * fourth-order term runs away with no data to hold it: 1.28 times the red in the corners, Lab a +16..+20 on a grey wall in lamp
+ * light. Past this radius the correction keeps its last value (1.01): corners +0..+4, the whole wall 0.9 rms instead of 3.6.
+ * Daylight never used this term (lens_for fades it out with the light colour). */
+#define SHADE_R2 .55f
 #define MATRIX CAL_FRONT_M
 #define MATRIX_DAY CAL_FRONT_M
 /* colour response against the rear sensor: light estimates are kept in rear terms */
@@ -57,6 +63,7 @@
 #define BLACK10 64.4f
 #define NOISE_A .172f
 #define SHADE CAL_SHADE
+#define SHADE_R2 1.f
 #define MATRIX CAL_M
 #define MATRIX_DAY CAL_DAY
 #define SEE_R 1.f
@@ -180,7 +187,7 @@ static void lens_for(float rg)
 	float k = CLAMP((CAL_LAMP[0] - rg) / .25f, 0.f, 1.f);
 	for (int c = 0; c < 3; c++) for (int i = 0; i < 289; i++) {
 		float v = LSC_WARM[c][i] * (1 - k) + LSC_DAY[c][i] * k;
-		if (c != 1) { float x = (i % 17 - 8) / 8.f, y = (i / 17 - 8) / 8.f, r2 = (x * x * W * W + y * y * H * H) / (float) (W * W + H * H); const float *s = SHADE + (c ? 2 : 0); v *= expf((1 - k) * (s[0] * r2 + s[1] * r2 * r2)); }
+		if (c != 1) { float x = (i % 17 - 8) / 8.f, y = (i / 17 - 8) / 8.f, r2 = MIN((x * x * W * W + y * y * H * H) / (float) (W * W + H * H), SHADE_R2); const float *s = SHADE + (c ? 2 : 0); v *= expf((1 - k) * (s[0] * r2 + s[1] * r2 * r2)); }
 		g_lsc[c][i] = v;
 	}
 }
