@@ -1,4 +1,5 @@
 #include "camera-private.h"
+#include "astro.h"
 #include "calib.h"
 #include <jpeglib.h>
 #ifdef __ARM_NEON
@@ -73,7 +74,7 @@ static gboolean stream(PppCamera *c, GError **error)
 /* ---- exposure ---- */
 void ppp_expose(PppCamera *c, float us, float gain)
 {
-	int lines = CLAMP(lrint(us / c->line_us), 4, 30000), vb = MAX(lines + c->m->margin - c->h, c->video ? ppp_get_ctrl(c->sfd, V4L2_CID_VBLANK) * 0 + (c->m->front ? 24 : c->h > 2000 ? 120 : 44) : c->m->vblank_min), code;
+	int lines = CLAMP(lrint(us / c->line_us), 4, 65515), /* 0.717 s at most: what the driver takes */ vb = MAX(lines + c->m->margin - c->h, c->video ? ppp_get_ctrl(c->sfd, V4L2_CID_VBLANK) * 0 + (c->m->front ? 24 : c->h > 2000 ? 120 : 44) : c->m->vblank_min), code;
 	/* Both sensor drivers start with a digital gain above one: 1024 (4 times) for IMX258, 512 (twice) for OV8858, the unit being
 	 * 256. That left the low bits of the 10 empty and cut the lights. `gain` still counts from there; now the analogue part does as
 	 * much of it as it can (up to 16) and the digital part only the rest. */
@@ -196,8 +197,8 @@ static void focus_step(PppCamera *c, const Buf *b)
 	if (c->fstate != PPP_FOCUS_SEEKING) {
 		/* Follow, as dual-pixel cameras do: every frame, a share of the measured error straight away. The average of the last
 		 * frames must leave a dead zone first, so the lens never hunts on noise; far off, it is a seek from the start. */
-		if (!ok || q < .35f) { c->ftrack *= .5f; return; } c->ftrack = c->ftrack ? .5f * c->ftrack + .5f * s : s;
-		if (fabsf(s) > 2.5f && fabsf(c->ftrack) > 1.5f) { c->fstate = PPP_FOCUS_SEEKING; c->fiter = 0; c->sweep = 0; c->ftrack = 0; return; }
+		if (!ok || q < .5f) { c->ftrack *= .5f; return; } /* in the dark the phase is weak: only a sure one may move the lens */ c->ftrack = c->ftrack ? .5f * c->ftrack + .5f * s : s;
+		if (fabsf(s) > 2.5f && fabsf(c->ftrack) > 1.5f && q > .7f) { c->fstate = PPP_FOCUS_SEEKING; c->fiter = 0; c->sweep = 0; c->ftrack = 0; return; }
 		if (fabsf(c->ftrack) < .3f) return;
 		int step = lrintf(-c->ftrack * c->slope * .8f); if (step) { ppp_lens(c, CLAMP(c->fpos + step, 120, FOCUS_MAX)); c->ftrack = 0; } return;
 	}
@@ -357,6 +358,11 @@ static gpointer run(gpointer p)
 		Shot *w = c->want;
 		if (w) { if (c->settle || c->fwait || (!w->n && c->fstate == PPP_FOCUS_SEEKING && g_get_monotonic_time() - w->t0 < 900000)) w = NULL; else if (c->wskip) { c->wskip--; w = NULL; } }
 		g_mutex_unlock(&c->lock);
+		if (w && w->astro) { /* astro: hand the frame over when the worker is free, else let it go */
+			if (g_async_queue_length(w->q) < 1) { g_async_queue_push(w->q, pack10(c->m, q->map, c->stride)); w->n++; }
+			if (w->n >= w->target || g_get_monotonic_time() - w->t0 > w->limit) { g_mutex_lock(&c->lock); c->want = NULL; ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); g_async_queue_push(w->q, w); }
+			w = NULL;
+		}
 		if (w) { /* tripod: copy while the next frame is being exposed */
 			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else w->f[w->n] = pack10(c->m, q->map, c->stride); if (!w->n && !w->dark) quick(c, w, w->f[0], c->white); w->n++; w->us = q->us; w->gain = q->gain;
 			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
@@ -381,11 +387,38 @@ static gpointer copy_run(gpointer p)
 	for (int i = 0; i < s->n; i++) { s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride); if (!i) quick(c, s, s->f[0], c->white); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
 	submit(s); g_free(k); return NULL;
 }
+/* Astro: frames of up to 0.7 s for a minute, added up on a thread of their own as they come (astro.c). The lens stays where
+ * it was: focus on something far before. */
+static gpointer astro_run(gpointer p)
+{
+	Shot *s = p; const PppEngine *e = s->m->eng; int added = 0;
+	for (;;) {
+		gpointer f = g_async_queue_pop(s->q); if (f == s) break;
+		if (astro_add(s->astro, f, s->us / 1e6, s->gain) == 0) added++; g_free(f);
+		if (added % 12 == 1 && s->quick) { const int pw = e->w / 16 & ~1, ph = e->h / 16 & ~1; guint8 *o = g_malloc(pw * ph * 3); astro_preview(s->astro, o, pw, ph); Quick *z = g_new(Quick, 1); *z = (Quick) { g_bytes_new_take(o, pw * ph * 3), pw, ph, s->orient, s->quick, s->quick_data }; g_idle_add(quick_done, z); }
+	}
+	AstroStatus st; astro_status(s->astro, &st); guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3);
+	if (!added || !rgb || astro_finish(s->astro, rgb, NULL)) s->error = g_strdup("Не удалось собрать снимок звёзд"); else if (!write_jpeg(s, rgb)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
+	g_message("astro: %d of %d frames added, %d tracked, %d stars, turn %.3f, k1 %.3f, sky %.0f %%, %d hot, %.0f ms a frame", added, s->n, st.aligned, st.stars, st.turn, st.k1, st.sky_part * 100, st.hot, st.ms_mean);
+	astro_free(s->astro); g_free(rgb); g_async_queue_unref(s->q); s->used = added; s->secs = (g_get_monotonic_time() - s->t0) / 1e6; g_idle_add(finished, s); return NULL;
+}
 void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, gboolean raw, PppDone done, gpointer data)
 {
 	Shot *s = g_new0(Shot, 1); s->m = c->m; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending);
 	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom;
 	if (c->video || c->failure || c->want || !c->nheld) { s->error = g_strdup(c->failure ? c->failure : "Камера ещё занята предыдущим снимком"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
+	if (mode == PPP_MODE_ASTRO && !c->m->front) {
+		/* The plan is for the dark sky; a lit scene would clip: no more light a frame than the meter asks for:
+		 * many frames keep the shadows clean anyway. */
+		AstroPlan pl = astro_plan(60, c->line_us, 65515); float want = c->tus * c->tgain; if (pl.exposure_us * pl.gain > want) { pl.gain = MAX(want / pl.exposure_us, PPP_LEAST_GAIN(c)); pl.exposure_us = MIN(pl.exposure_us, want / pl.gain); }
+		float m[9], wb[3]; c->m->eng->color(c->rg, c->bg, m, wb);
+		AstroOptions o = { .wb_r = wb[0], .wb_b = wb[2], .matrix = c->astro_m, .phase_pixels = 1, .crop = (c->m->eng->w - c->m->eng->out_w) / 2, .threads = 2, .noise_a = .172f * 16, .noise_b = .04f * 16, .noise_c = .105f * 16 };
+		memcpy(c->astro_m, m, sizeof m);
+		if (!(s->astro = astro_new(c->m->eng->w, c->m->eng->h, &o))) { s->error = g_strdup("Не хватило памяти для снимка звёзд"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
+		c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, pl.exposure_us, pl.gain); s->us = c->tus; s->gain = c->tgain; s->target = pl.frames; s->limit = (gint64) (pl.frames * pl.frame_s * 1.6e6); s->fixed = TRUE; s->quick = c->quick; s->quick_data = c->quick_data;
+		s->q = g_async_queue_new(); g_thread_unref(g_thread_new("astro", astro_run, s)); c->want = s; c->wskip = 2; g_mutex_unlock(&c->lock);
+		g_message("astro: %d frames of %.0f ms at gain %.2f, trails %.2f px, drift %.0f px", pl.frames, pl.exposure_us / 1e3, pl.gain, pl.trail_px, pl.drift_px); return;
+	}
 	if (mode != PPP_MODE_PHOTO) { /* night: more light, still short enough for hands; tripod: low gain, long times */
 		c->saved_us = c->tus; c->saved_gain = c->tgain; float ev = c->tus * c->tgain, us, gain;
 		if (mode == PPP_MODE_TRIPOD) { us = CLAMP(ev / 1.5f, 40.f, 200000.f); s->target = 16; } else { us = CLAMP(ev / 4, 40.f, 60000.f); s->target = 14; }

@@ -13,8 +13,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private const int VIDEO = 0;
 	private const int PHOTO = 1;
 	private const string TORCH = "/sys/class/leds/white:flash/brightness";
-	private const string[] MODES = { "Видео", "Фото", "Ночь", "Штатив" };
-	private const string[] HINTS = { "", "", "Держите телефон ровно", "Не трогайте телефон" };
+	private const string[] MODES = { "Видео", "Фото", "Ночь", "Штатив", "Звёзды" };
+	private const string[] HINTS = { "", "", "Держите телефон ровно", "Не трогайте телефон", "Минута на неподвижной опоре, фокус вдаль" };
 
 	private Ppp.Camera? camera;
 	private Settings settings = new Settings ();

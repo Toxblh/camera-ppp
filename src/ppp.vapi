@@ -3,7 +3,7 @@ namespace Ppp {
 	[CCode (cname = "PppFocus", cprefix = "PPP_FOCUS_", has_type_id = false)]
 	public enum Focus { IDLE, SEEKING, LOCKED, FAILED }
 	[CCode (cname = "PppMode", cprefix = "PPP_MODE_", has_type_id = false)]
-	public enum Mode { PHOTO, NIGHT, TRIPOD }
+	public enum Mode { PHOTO, NIGHT, TRIPOD, ASTRO }
 	[CCode (cname = "PppDone", has_target = true, instance_pos = -1)]
 	public delegate void Done (string path, string? error, double seconds, int used);
 	[CCode (cname = "PppQuick", has_target = true, instance_pos = -1)]

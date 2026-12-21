@@ -4,7 +4,7 @@
 #include <glib.h>
 typedef struct _PppCamera PppCamera;
 typedef enum { PPP_FOCUS_IDLE, PPP_FOCUS_SEEKING, PPP_FOCUS_LOCKED, PPP_FOCUS_FAILED } PppFocus;
-typedef enum { PPP_MODE_PHOTO, PPP_MODE_NIGHT, PPP_MODE_TRIPOD } PppMode;
+typedef enum { PPP_MODE_PHOTO, PPP_MODE_NIGHT, PPP_MODE_TRIPOD, PPP_MODE_ASTRO } PppMode;
 typedef void (*PppDone)(const char *path, const char *error, double seconds, int used, gpointer data);
 
 /* small RGB picture right after the shutter, long before the photo is ready */
