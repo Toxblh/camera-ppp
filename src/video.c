@@ -23,6 +23,7 @@
 #define K_TONE 1.5f              /* raw value 1/K_TONE is display white */
 
 struct Video {
+	int dump, dumped; guint8 *shot[16]; /* experiment: full ISP frames for tools/isp-photo.c */
 	struct { guint8 *map; size_t len; int fd; guint n; } b[NB]; int nb, held[2], nheld;
 	/* camera path: x, y in canvas px, roll in radians; index is the frame number % HIST */
 	float path[HIST][3], soft[3]; gint64 stamp[HIST]; guint n; float rho; int level;
@@ -66,13 +67,22 @@ static void params(PppCamera *c, gboolean all)
 		struct rkisp1_cif_isp_lsc_config *l = &p->others.lsc_config; l->config_width = c->w; l->config_height = c->h;
 		for (int y = 0; y < 17; y++) for (int x = 0; x < 17; x++) { l->r_data_tbl[y][x] = MIN(lrintf(c->m->eng->lens_table(0)[y * 17 + x] * 1024), 4095); l->gr_data_tbl[y][x] = l->gb_data_tbl[y][x] = MIN(lrintf(c->m->eng->lens_table(1)[y * 17 + x] * 1024), 4095); l->b_data_tbl[y][x] = MIN(lrintf(c->m->eng->lens_table(2)[y * 17 + x] * 1024), 4095); }
 		for (int k = 0; k < 8; k++) { l->x_size_tbl[k] = c->w * (k + 1) / 16 - c->w * k / 16; l->y_size_tbl[k] = c->h * (k + 1) / 16 - c->h * k / 16; l->x_grad_tbl[k] = lrint(32768. / l->x_size_tbl[k]); l->y_grad_tbl[k] = lrint(32768. / l->y_size_tbl[k]); }
+		const gboolean plain = g_getenv("PPP_ISP_PLAIN") != NULL;
 		static const int seg[16] = { 64, 64, 64, 64, 128, 128, 128, 128, 256, 256, 256, 512, 512, 512, 512, 512 }; int x = 0; p->others.goc_config.mode = 0;
 		for (int k = 0; k < 17; k++) { p->others.goc_config.gamma_y[k] = lrintf(curve(MIN(x / 4095.f, 1)) * 1023); if (k < 16) x += seg[k]; }
 		p->others.flt_config = (struct rkisp1_cif_isp_flt_config) { .mode = 1, .grn_stage1 = 4, .chr_h_mode = 3, .chr_v_mode = 3, .thresh_bl0 = 18, .thresh_bl1 = 32, .thresh_sh0 = 40, .thresh_sh1 = 60, .lum_weight = 0x00022040, .fac_sh1 = 0x12, .fac_sh0 = 0x0f, .fac_mid = 0x0b, .fac_bl0 = 0x06, .fac_bl1 = 0x02 };
-		struct rkisp1_cif_isp_dpcc_config *d = &p->others.dpcc_config; d->mode = RKISP1_CIF_ISP_DPCC_MODE_STAGE1_ENABLE; d->output_mode = 3; d->set_use = 3;
-		/* a pixel is bad when any of the sets says so: a careful one with all tests, a sharp one for lone bright dots */
+		if (plain) { struct rkisp1_cif_isp_flt_config *f = &p->others.flt_config; f->thresh_bl0 = f->thresh_bl1 = f->thresh_sh0 = f->thresh_sh1 = 0; f->fac_sh1 = f->fac_sh0 = f->fac_mid = f->fac_bl0 = f->fac_bl1 = 0x10; f->grn_stage1 = 0; f->chr_h_mode = f->chr_v_mode = 0; }
+		struct rkisp1_cif_isp_dpcc_config *d = &p->others.dpcc_config; d->mode = RKISP1_CIF_ISP_DPCC_MODE_STAGE1_ENABLE; d->output_mode = 3;
+		/* a pixel is bad when any of the sets says so: a careful one with all tests, and two sharp ones for lone dots. Their green
+		 * halves use a single test each, lines and peaks: that finds the phase detection pixels, which all tests together miss (tools/dpcc.c) */
 		d->methods[0] = (struct rkisp1_cif_isp_dpcc_methods_config) { .method = 0x1f1f, .line_thresh = 0x0808, .line_mad_fac = 0x0404, .pg_fac = 0x0808, .rnd_thresh = 0x0a0a, .rg_fac = 0x2020 };
-		d->methods[1] = (struct rkisp1_cif_isp_dpcc_methods_config) { .method = 0x0707, .line_thresh = 0x0c0c, .line_mad_fac = 0x0606, .pg_fac = 0x0505, .rnd_thresh = 0x0808, .rg_fac = 0x2020 }; d->ro_limits = 0x5; d->rnd_offs = 0xa;
+		d->methods[1] = (struct rkisp1_cif_isp_dpcc_methods_config) { .method = 0x0702, .line_thresh = 0x0c04, .line_mad_fac = 0x0602, .pg_fac = 0x0505, .rnd_thresh = 0x0808, .rg_fac = 0x2020 };
+		d->methods[2] = d->methods[1]; d->methods[2].method = 0x0701; d->methods[2].pg_fac = 0x0504; d->set_use = 7; d->ro_limits = 0x5; d->rnd_offs = 0xa;
+		const char *t = g_getenv("PPP_DPCC"); /* mode of the third set for the scorer: green line/mad, peak */
+		unsigned q[8]; if (t && sscanf(t, "%x %x %x %x %x %x %x %x", q, q + 1, q + 2, q + 3, q + 4, q + 5, q + 6, q + 7) == 8) {
+			d->set_use = q[0]; d->methods[1].method = q[1]; d->methods[1].line_thresh = q[2]; d->methods[1].line_mad_fac = q[3]; d->methods[1].pg_fac = q[4];
+			d->methods[2] = d->methods[1]; d->methods[2].method = q[5]; d->methods[2].pg_fac = q[6]; d->methods[2].rg_fac = q[7];
+		}
 	}
 	p->module_en_update = p->module_ens = p->module_cfg_update = mods;
 	struct v4l2_buffer b = { .index = i, .type = META, .memory = V4L2_MEMORY_MMAP, .bytesused = sizeof *p }; if (!ioctl(c->pfd, VIDIOC_QBUF, &b)) v->pbusy[i] = TRUE; else g_warning("isp parameters: %s", g_strerror(errno));
@@ -112,7 +122,7 @@ static const float CROP[3] = { 1, .90f, .80f };                /* part of the ca
 /* shift and roll of the picture since the last frame */
 static void steady(PppCamera *c, const guint8 *y, int stride)
 {
-	Video *v = c->v; const int W4 = c->m->sw / 4, H4 = c->m->sh / 4, W8 = W4 / 2, H8 = H4 / 2; guint8 row[2304]; int cur = v->n & 1; guint8 *q4 = v->lum[cur][0], *q8 = v->lum[cur][1], *p4 = v->lum[!cur][0], *p8 = v->lum[!cur][1];
+	Video *v = c->v; const int W4 = c->m->sw / 4, H4 = c->m->sh / 4, W8 = W4 / 2, H8 = H4 / 2; guint8 row[4352]; int cur = v->n & 1; guint8 *q4 = v->lum[cur][0], *q8 = v->lum[cur][1], *p4 = v->lum[!cur][0], *p8 = v->lum[!cur][1];
 	for (int j = 0; j < H4; j++) { memcpy(row, y + (size_t) (j * 4 + 1) * stride, W4 * 4); guint8 *o = q4 + j * W4; for (int i = 0; i < W4; i++) o[i] = (row[4 * i] + row[4 * i + 1] + row[4 * i + 2] + row[4 * i + 3] + 2) >> 2; }
 	for (int j = 0; j < H8; j++) { const guint8 *s = q4 + 2 * j * W4, *t = s + W4; guint8 *o = q8 + j * W8; for (int i = 0; i < W8; i++) o[i] = (s[2 * i] + s[2 * i + 1] + t[2 * i] + t[2 * i + 1] + 2) >> 2; }
 	guint n = ++v->n; float d[3] = { 0 }; if (v->pvalid) steady_motion(p4, p8, q4, q8, W4, H4, v->vel, d);
@@ -138,7 +148,7 @@ static void follow(PppCamera *c)
 
 static void measure(PppCamera *c, const guint8 *y, int stride)
 {
-	Video *v = c->v; int hist[256] = { 0 }, n = 0; double roi = 0; int rn = 0; const int w = c->m->sw, h = c->m->sh, rx = c->roix * w, ry = c->roiy * h; guint8 row[2304]; const guint8 *uv = y + (size_t) h * stride; const gboolean light = c->seq % 12 == 1;
+	Video *v = c->v; int hist[256] = { 0 }, n = 0; double roi = 0; int rn = 0; const int w = c->m->sw, h = c->m->sh, rx = c->roix * w, ry = c->roiy * h; guint8 row[4352]; const guint8 *uv = y + (size_t) h * stride; const gboolean light = c->seq % 12 == 1;
 	float cells[48 * 64][3]; if (light) memset(cells, 0, sizeof cells);
 	for (int j = 24; j < h - 24; j += 32) { memcpy(row, y + (size_t) j * stride, w); for (int i = 24; i < w - 24; i += 8) { hist[row[i]]++; n++; if (ABS(i - rx) < w / 10 && ABS(j - ry) < h / 10) { roi += v->linf[row[i]]; rn++; } } }
 	int a = 0, q = 255; while (q > 17 && (a += hist[q]) < n / 50) q--;
@@ -146,7 +156,7 @@ static void measure(PppCamera *c, const guint8 *y, int stride)
 		/* undo tone curve, matrix and gains: back to what the sensor saw */
 		float m[9], g[3], d, I[9]; film_color(c, m, g); d = m[0]*(m[4]*m[8]-m[5]*m[7])-m[1]*(m[3]*m[8]-m[5]*m[6])+m[2]*(m[3]*m[7]-m[4]*m[6]);
 		I[0]=(m[4]*m[8]-m[5]*m[7])/d; I[1]=(m[2]*m[7]-m[1]*m[8])/d; I[2]=(m[1]*m[5]-m[2]*m[4])/d; I[3]=(m[5]*m[6]-m[3]*m[8])/d; I[4]=(m[0]*m[8]-m[2]*m[6])/d; I[5]=(m[2]*m[3]-m[0]*m[5])/d; I[6]=(m[3]*m[7]-m[4]*m[6])/d; I[7]=(m[1]*m[6]-m[0]*m[7])/d; I[8]=(m[0]*m[4]-m[1]*m[3])/d;
-		for (int cy = 1; cy < 48; cy++) { guint8 ruv[2304]; int j = cy * h / 48 & ~1; memcpy(row, y + (size_t) j * stride, w); memcpy(ruv, uv + (size_t) (j / 2) * stride, w);
+		for (int cy = 1; cy < 48; cy++) { guint8 ruv[4352]; int j = cy * h / 48 & ~1; memcpy(row, y + (size_t) j * stride, w); memcpy(ruv, uv + (size_t) (j / 2) * stride, w);
 			for (int cx = 1; cx < 64; cx++) { int i = cx * w / 64 & ~1; float Y = 0, U = 0, V = 0; for (int k = 0; k < 8; k += 2) { Y += row[i + k]; U += ruv[i + k]; V += ruv[i + k + 1]; } Y = (Y / 4 - 16) / 219; U = (U / 4 - 128) / 224; V = (V / 4 - 128) / 224;
 				float rgb[3] = { Y + 1.5748f * V, Y - .1873f * U - .4681f * V, Y + 1.8556f * U }; if (rgb[0] > .93f || rgb[1] > .93f || rgb[2] > .93f || Y < .06f) continue; for (int k = 0; k < 3; k++) rgb[k] = v->linf[CLAMP(lrintf(rgb[k] * 219 + 16), 0, 255)];
 				float *o = cells[cy * 64 + cx]; int li = cy * 16 / 48 * 17 + cx * 16 / 64; for (int k = 0; k < 3; k++) o[k] = MAX((I[3*k] * rgb[0] + I[3*k+1] * rgb[1] + I[3*k+2] * rgb[2]) / g[k] / c->m->eng->lens_table(k)[li] * 239, 0); } }
@@ -276,6 +286,7 @@ gpointer ppp_video_run(gpointer p)
 		if (b.flags & V4L2_BUF_FLAG_ERROR) { give(c, b.index); continue; }
 		const guint8 *y = v->b[b.index].map; g_mutex_lock(&c->lock); c->seq++; gint64 t = b.timestamp.tv_sec * G_USEC_PER_SEC + b.timestamp.tv_usec; if (c->last && t > c->last) c->fps += .1 * (1e6 / (t - c->last) - c->fps); c->last = t;
 		if (c->settle && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; }
+		if (v->dump && !c->settle && !v->left && !v->wait) { size_t z = (size_t) c->stride * c->m->sh * 3 / 2; v->shot[v->dumped] = g_malloc(z); memcpy(v->shot[v->dumped], y, z); if (++v->dumped == v->dump) v->dump = 0; }
 		steady(c, y, c->stride); follow(c); v->b[b.index].n = v->n; v->stamp[v->n % HIST] = t;
 		if (c->seq % 2) measure(c, y, c->stride); focus(c, y, c->stride);
 		/* while filming a buffer goes back only after its film frame is done */
@@ -284,6 +295,12 @@ gpointer ppp_video_run(gpointer p)
 		g_mutex_unlock(&c->lock);
 	}
 	return NULL;
+}
+
+gboolean ppp_camera_dump(PppCamera *c, const char *path, int n)
+{
+	Video *v = c->v; g_mutex_lock(&c->lock); v->dumped = 0; v->dump = n; g_mutex_unlock(&c->lock); for (int i = 0; i < 100; i++) { g_usleep(50000); g_mutex_lock(&c->lock); int d = v->dump; g_mutex_unlock(&c->lock); if (!d) break; }
+	FILE *f = fopen(path, "wb"); if (!f) return FALSE; for (int i = 0; i < v->dumped; i++) { fwrite(v->shot[i], c->stride, c->m->sh * 3 / 2, f); g_free(v->shot[i]); } fclose(f); printf("%s: %d frames %dx%d stride %d, %.0f us x%.1f, light %.3f %.3f, %.1f fps\n", path, v->dumped, c->m->sw, c->m->sh, c->stride, c->us, c->gain, c->rg, c->bg, c->fps); return v->dumped == n;
 }
 
 /* ---- recording ---- */

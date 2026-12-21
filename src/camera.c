@@ -44,7 +44,7 @@ gboolean ppp_setup(PppCamera *c, GError **error)
 		if (fc < 0 || fi < 0 || fr < 0 || c->sfd < 0 || c->vfd < 0) FAIL("Нет доступа к камере");
 		int w = c->w, h = c->h; guint32 in = k->mbus, mid = c->video ? MEDIA_BUS_FMT_YUYV8_2X8 : in, out = c->video ? MEDIA_BUS_FMT_YUYV8_1_5X8 : in;
 		ok = fmt_set(c->sfd, 0, in, w, h) && fmt_set(fc, 0, in, w, h) && fmt_set(fc, 1, in, w, h) && fmt_set(fi, 0, in, w, h); crop_set(fi, 0, w, h);
-		fmt_set(fi, 2, mid, w, h); crop_set(fi, 2, w, h); /* the crop limits the format, the format carries the code */ ok = ok && fmt_set(fi, 2, mid, w, h); ok = ok && fmt_set(fr, 0, mid, w, h); crop_set(fr, 0, w, h);
+		fmt_set(fi, 2, mid, w, h); crop_set(fi, 2, w, h); /* the crop limits the format, the format carries the code */ ok = ok && fmt_set(fi, 2, mid, w, h); ok = ok && fmt_set(fr, 0, mid, w, h); crop_set(fr, 0, c->video && k->sw > w - 64 && k->sw < w ? k->sw : w, h); /* near full size: cut, do not rescale */
 		ok = ok && fmt_set(fr, 1, out, c->video ? k->sw : w, c->video ? k->sh : h); err = errno;
 		close(fc); close(fi); close(fr); if (!ok) { errno = err ? err : EINVAL; g_message("%dx%d refused for %s", w, h, k->sensor); FAIL("Камера не приняла режим %dx%d", w, h); }
 		return TRUE;
@@ -73,7 +73,7 @@ static gboolean stream(PppCamera *c, GError **error)
 /* ---- exposure ---- */
 void ppp_expose(PppCamera *c, float us, float gain)
 {
-	int lines = CLAMP(lrint(us / c->line_us), 4, 30000), vb = MAX(lines + c->m->margin - c->h, c->video ? ppp_get_ctrl(c->sfd, V4L2_CID_VBLANK) * 0 + (c->m->front ? 24 : 44) : c->m->vblank_min), code;
+	int lines = CLAMP(lrint(us / c->line_us), 4, 30000), vb = MAX(lines + c->m->margin - c->h, c->video ? ppp_get_ctrl(c->sfd, V4L2_CID_VBLANK) * 0 + (c->m->front ? 24 : c->h > 2000 ? 120 : 44) : c->m->vblank_min), code;
 	if (c->m->front) { code = CLAMP(lrintf(128 * gain), 128, 2047); c->tgain = code / 128.f; } else { code = CLAMP(lrintf(512 - 512 / gain), 0, 480); c->tgain = 512.f / (512 - code); }
 	ppp_set_ctrl(c->sfd, V4L2_CID_VBLANK, vb); ppp_set_ctrl(c->sfd, V4L2_CID_EXPOSURE, lines); ppp_set_ctrl(c->sfd, V4L2_CID_ANALOGUE_GAIN, code);
 	c->tus = lines * c->line_us; c->settle = 4;
@@ -477,7 +477,9 @@ char *ppp_camera_describe(PppCamera *c)
 static int last_focus = 240;
 PppCamera *ppp_camera_new(gboolean front, gboolean video, GError **error)
 {
-	PppCamera *c = g_new0(PppCamera, 1); c->m = &MODELS[front ? 1 : 0]; c->video = video; defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
+	PppCamera *c = g_new0(PppCamera, 1); c->m = &MODELS[front ? 1 : 0]; c->video = video;
+	if (video && g_getenv("PPP_ISP_FULL")) { static Model full; full = *c->m; full.vw = full.w; full.vh = full.h; full.sw = full.w & ~63; full.sh = full.h; c->m = &full; } /* experiment */
+	 defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
 	g_mutex_init(&c->lock); c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1;
 	if (!ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }
 	struct v4l2_ext_control x = { .id = V4L2_CID_PIXEL_RATE }; struct v4l2_ext_controls xs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &x };
