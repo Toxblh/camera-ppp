@@ -23,6 +23,7 @@
 #define K_TONE 1.5f              /* raw value 1/K_TONE is display white */
 
 struct Video {
+	int flat, pedestal, noflt, dpf, sum, summed, skip; guint32 *acc; char *sumto; /* experiment: averages of many frames under other ISP settings, tools/isp-sum.c */
 	int dump, dumped; guint8 *shot[16]; /* experiment: full ISP frames for tools/isp-photo.c */
 	struct { guint8 *map; size_t len; int fd; guint n; } b[NB]; int nb, held[2], nheld;
 	/* camera path: x, y in canvas px, roll in radians; index is the frame number % HIST */
@@ -58,18 +59,19 @@ static void params(PppCamera *c, gboolean all)
 	for (;;) { struct v4l2_buffer b = { .type = META, .memory = V4L2_MEMORY_MMAP }; if (!v->pon || ioctl(c->pfd, VIDIOC_DQBUF, &b)) break; v->pbusy[b.index] = FALSE; }
 	int i = 0; while (i < NP && v->pbusy[i]) i++; if (i == NP) return;
 	struct rkisp1_params_cfg *p = v->par[i]; memset(p, 0, sizeof *p); float m[9], g[3]; film_color(c, m, g);
+	if (v->flat) { g[0] = g[1] = g[2] = 1; for (int k = 0; k < 9; k++) m[k] = k % 4 == 0; }
 	guint32 mods = RKISP1_CIF_ISP_MODULE_AWB_GAIN | RKISP1_CIF_ISP_MODULE_CTK;
 	p->others.awb_gain_config = (struct rkisp1_cif_isp_awb_gain_config) { .gain_red = MIN(lrintf(g[0] * 256), 1023), .gain_green_r = 256, .gain_green_b = 256, .gain_blue = MIN(lrintf(g[2] * 256), 1023) };
 	for (int k = 0; k < 9; k++) p->others.ctk_config.coeff[k / 3][k % 3] = (guint16) (lrintf(CLAMP(m[k], -7.9f, 7.9f) * 128)) & 0x7ff;
 	if (all) {
 		mods |= RKISP1_CIF_ISP_MODULE_BLS | RKISP1_CIF_ISP_MODULE_LSC | RKISP1_CIF_ISP_MODULE_GOC | RKISP1_CIF_ISP_MODULE_FLT | RKISP1_CIF_ISP_MODULE_DPCC;
-		const int bl = lrintf(c->m->eng->black * 16); p->others.bls_config.fixed_val = (struct rkisp1_cif_isp_bls_fixed_val) { bl, bl, bl, bl };
+		const int bl = lrintf(c->m->eng->black * 16) - v->pedestal; p->others.bls_config.fixed_val = (struct rkisp1_cif_isp_bls_fixed_val) { bl, bl, bl, bl };
 		struct rkisp1_cif_isp_lsc_config *l = &p->others.lsc_config; l->config_width = c->w; l->config_height = c->h;
 		for (int y = 0; y < 17; y++) for (int x = 0; x < 17; x++) { l->r_data_tbl[y][x] = MIN(lrintf(c->m->eng->lens_table(0)[y * 17 + x] * 1024), 4095); l->gr_data_tbl[y][x] = l->gb_data_tbl[y][x] = MIN(lrintf(c->m->eng->lens_table(1)[y * 17 + x] * 1024), 4095); l->b_data_tbl[y][x] = MIN(lrintf(c->m->eng->lens_table(2)[y * 17 + x] * 1024), 4095); }
 		for (int k = 0; k < 8; k++) { l->x_size_tbl[k] = c->w * (k + 1) / 16 - c->w * k / 16; l->y_size_tbl[k] = c->h * (k + 1) / 16 - c->h * k / 16; l->x_grad_tbl[k] = lrint(32768. / l->x_size_tbl[k]); l->y_grad_tbl[k] = lrint(32768. / l->y_size_tbl[k]); }
-		const gboolean plain = g_getenv("PPP_ISP_PLAIN") != NULL;
+		const gboolean plain = v->flat || g_getenv("PPP_ISP_PLAIN") != NULL;
 		static const int seg[16] = { 64, 64, 64, 64, 128, 128, 128, 128, 256, 256, 256, 512, 512, 512, 512, 512 }; int x = 0; p->others.goc_config.mode = 0;
-		for (int k = 0; k < 17; k++) { p->others.goc_config.gamma_y[k] = lrintf(curve(MIN(x / 4095.f, 1)) * 1023); if (k < 16) x += seg[k]; }
+		for (int k = 0; k < 17; k++) { p->others.goc_config.gamma_y[k] = lrintf((v->flat ? sqrtf(MIN(x / 4095.f, 1)) : curve(MIN(x / 4095.f, 1))) * 1023); if (k < 16) x += seg[k]; }
 		p->others.flt_config = (struct rkisp1_cif_isp_flt_config) { .mode = 1, .grn_stage1 = 4, .chr_h_mode = 3, .chr_v_mode = 3, .thresh_bl0 = 18, .thresh_bl1 = 32, .thresh_sh0 = 40, .thresh_sh1 = 60, .lum_weight = 0x00022040, .fac_sh1 = 0x12, .fac_sh0 = 0x0f, .fac_mid = 0x0b, .fac_bl0 = 0x06, .fac_bl1 = 0x02 };
 		if (plain) { struct rkisp1_cif_isp_flt_config *f = &p->others.flt_config; f->thresh_bl0 = f->thresh_bl1 = f->thresh_sh0 = f->thresh_sh1 = 0; f->fac_sh1 = f->fac_sh0 = f->fac_mid = f->fac_bl0 = f->fac_bl1 = 0x10; f->grn_stage1 = 0; f->chr_h_mode = f->chr_v_mode = 0; }
 		struct rkisp1_cif_isp_dpcc_config *d = &p->others.dpcc_config; d->mode = RKISP1_CIF_ISP_DPCC_MODE_STAGE1_ENABLE; d->output_mode = 3;
@@ -84,7 +86,13 @@ static void params(PppCamera *c, gboolean all)
 			d->methods[2] = d->methods[1]; d->methods[2].method = q[5]; d->methods[2].pg_fac = q[6]; d->methods[2].rg_fac = q[7];
 		}
 	}
+	if (all && v->dpf) { /* the prefilter on the mosaic: v->dpf is its inverse strength, 64 being libcamera's plain */
+		mods |= RKISP1_CIF_ISP_MODULE_DPF | RKISP1_CIF_ISP_MODULE_DPF_STRENGTH; struct rkisp1_cif_isp_dpf_config *d = &p->others.dpf_config; d->gain.mode = RKISP1_CIF_ISP_DPF_GAIN_USAGE_LSC_GAINS;
+		memset(d->g_flt.spatial_coeff, 16, 6); memset(d->rb_flt.spatial_coeff, 16, 6); d->g_flt.gr_enable = d->g_flt.gb_enable = d->rb_flt.r_enable = d->rb_flt.b_enable = 1; d->rb_flt.fltsize = RKISP1_CIF_ISP_DPF_RB_FILTERSIZE_13x9;
+		for (int k = 0; k < RKISP1_CIF_ISP_DPF_MAX_NLF_COEFFS; k++) d->nll.coeff[k] = 1023; d->nll.scale_mode = RKISP1_CIF_ISP_NLL_SCALE_LINEAR; p->others.dpf_strength_config = (struct rkisp1_cif_isp_dpf_strength_config) { v->dpf, v->dpf, v->dpf };
+	}
 	p->module_en_update = p->module_ens = p->module_cfg_update = mods;
+	if (all && v->acc) { p->module_en_update |= RKISP1_CIF_ISP_MODULE_FLT | RKISP1_CIF_ISP_MODULE_DPF; if (v->noflt) { p->module_ens &= ~RKISP1_CIF_ISP_MODULE_FLT; p->module_cfg_update &= ~RKISP1_CIF_ISP_MODULE_FLT; } }
 	struct v4l2_buffer b = { .index = i, .type = META, .memory = V4L2_MEMORY_MMAP, .bytesused = sizeof *p }; if (!ioctl(c->pfd, VIDIOC_QBUF, &b)) v->pbusy[i] = TRUE; else g_warning("isp parameters: %s", g_strerror(errno));
 }
 
@@ -165,7 +173,7 @@ static void measure(PppCamera *c, const guint8 *y, int stride)
 	if (c->settle) return;
 	float top = v->linf[MIN(q, 255)], f = q >= 232 ? .6f : .52f / MAX(top, .01f); if (c->tapped && rn) f = CLAMP(.2f / MAX(roi / rn, .004f), f * .4f, f * 2.5f);
 	if (f > .85f && f < 1.18f) return; f = powf(CLAMP(f, .3f, 4.f), .6f); /* no visible jumps on film */
-	float us, gain, ev = CLAMP(c->tev * f, 40.f, 480000.f); ppp_program(ev, 20000, &us, &gain); us = MIN(us, 30000); gain = CLAMP(ev / us, 1, 16); if (fabsf(us * gain / (c->tus * c->tgain) - 1) > .04f) { c->tev = us * gain; ppp_expose(c, us, gain); c->settle = 3; }
+	float us, gain, ev = CLAMP(c->tev * f, 40.f, 480000.f); ppp_program(c, ev, 20000, &us, &gain); us = MIN(us, 30000); gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); if (fabsf(us * gain / (c->tus * c->tgain) - 1) > .04f) { c->tev = us * gain; ppp_expose(c, us, gain); c->settle = 3; }
 }
 /* No phase pixels behind the binning: climb the contrast hill. */
 static float contrast(PppCamera *c, const guint8 *y, int stride)
@@ -287,8 +295,15 @@ gpointer ppp_video_run(gpointer p)
 		const guint8 *y = v->b[b.index].map; g_mutex_lock(&c->lock); c->seq++; gint64 t = b.timestamp.tv_sec * G_USEC_PER_SEC + b.timestamp.tv_usec; if (c->last && t > c->last) c->fps += .1 * (1e6 / (t - c->last) - c->fps); c->last = t;
 		if (c->settle && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; }
 		if (v->dump && !c->settle && !v->left && !v->wait) { size_t z = (size_t) c->stride * c->m->sh * 3 / 2; v->shot[v->dumped] = g_malloc(z); memcpy(v->shot[v->dumped], y, z); if (++v->dumped == v->dump) v->dump = 0; }
+		if (v->sum) { /* everything stays frozen meanwhile; the middle half of the frame is added up */
+			if (v->skip) v->skip--; else {
+				const int W = 2080, H = 1560, x0 = (c->m->sw - W) / 2 & ~1, y0 = (c->m->sh - H) / 2 & ~1; guint32 *a = v->acc;
+				for (int j = 0; j < H * 3 / 2; j++, a += W) { const guint8 *q = y + (size_t) c->stride * (j < H ? y0 + j : c->m->sh + y0 / 2 + j - H) + x0; for (int i = 0; i < W; i++) a[i] += q[i]; }
+				v->summed++; if (v->summed == 1 || (v->summed >= 8 && !(v->summed & (v->summed - 1)))) { g_autofree char *p = g_strdup_printf("%s-%d.u32", v->sumto, v->summed); FILE *f = fopen(p, "wb"); if (f) { fwrite(v->acc, 4, W * H * 3 / 2, f); fclose(f); } }
+				if (v->summed == v->sum) v->sum = 0; }
+			give(c, b.index); g_mutex_unlock(&c->lock); continue; }
 		steady(c, y, c->stride); follow(c); v->b[b.index].n = v->n; v->stamp[v->n % HIST] = t;
-		if (c->seq % 2) measure(c, y, c->stride); focus(c, y, c->stride);
+		if (c->seq % 2 && !v->acc) measure(c, y, c->stride); if (!v->acc) focus(c, y, c->stride);
 		/* while filming a buffer goes back only after its film frame is done */
 		if (v->filmer) { v->fifo[v->nfifo++] = b.index; v->held[0] = b.index; v->nheld = 1; feed(c); }
 		else { if (v->nheld == 2) { give(c, v->held[0]); v->held[0] = v->held[1]; v->nheld = 1; } v->held[v->nheld++] = b.index; }
@@ -297,6 +312,12 @@ gpointer ppp_video_run(gpointer p)
 	return NULL;
 }
 
+void ppp_camera_sum(PppCamera *c, const char *path, int n, int flat, int pedestal, int noflt, int dpf)
+{
+	Video *v = c->v; g_mutex_lock(&c->lock); v->flat = flat; v->pedestal = pedestal; v->noflt = noflt; v->dpf = dpf; g_free(v->sumto); v->sumto = g_strdup(path); if (!v->acc) v->acc = g_new(guint32, 2080 * 1560 * 3 / 2); memset(v->acc, 0, 2080 * 1560 * 6); params(c, TRUE); v->skip = 10; v->summed = 0; v->sum = n; g_mutex_unlock(&c->lock);
+	for (int i = 0; i < 400; i++) { g_usleep(50000); g_mutex_lock(&c->lock); int d = v->sum; g_mutex_unlock(&c->lock); if (!d) break; }
+	float m[9], g[3]; c->m->eng->color(c->rg, c->bg, m, g); printf("%s frames %d flat %d pedestal %d us %.0f gain %.2f wb %.4f %.4f ccm", path, v->summed, flat, pedestal, c->us, c->gain, g[0], g[2]); for (int k = 0; k < 9; k++) printf(" %.4f", m[k]); printf("\n"); fflush(stdout);
+}
 gboolean ppp_camera_dump(PppCamera *c, const char *path, int n)
 {
 	Video *v = c->v; g_mutex_lock(&c->lock); v->dumped = 0; v->dump = n; g_mutex_unlock(&c->lock); for (int i = 0; i < 100; i++) { g_usleep(50000); g_mutex_lock(&c->lock); int d = v->dump; g_mutex_unlock(&c->lock); if (!d) break; }

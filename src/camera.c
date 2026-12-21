@@ -74,16 +74,23 @@ static gboolean stream(PppCamera *c, GError **error)
 void ppp_expose(PppCamera *c, float us, float gain)
 {
 	int lines = CLAMP(lrint(us / c->line_us), 4, 30000), vb = MAX(lines + c->m->margin - c->h, c->video ? ppp_get_ctrl(c->sfd, V4L2_CID_VBLANK) * 0 + (c->m->front ? 24 : c->h > 2000 ? 120 : 44) : c->m->vblank_min), code;
-	if (c->m->front) { code = CLAMP(lrintf(128 * gain), 128, 2047); c->tgain = code / 128.f; } else { code = CLAMP(lrintf(512 - 512 / gain), 0, 480); c->tgain = 512.f / (512 - code); }
+	/* Both sensor drivers start with a digital gain above one: 1024 (4 times) for IMX258, 512 (twice) for OV8858, the unit being
+	 * 256. That left the low bits of the 10 empty and cut the lights. `gain` still counts from there; now the analogue part does as
+	 * much of it as it can (up to 16) and the digital part only the rest. */
+	const int d0 = PPP_DIGITAL(c); float all = CLAMP(gain, PPP_LEAST_GAIN(c), 16) * d0 / 256, an;
+	if (c->m->front) { code = CLAMP(lrintf(128 * MIN(all, 15.9f)), 128, 2047); an = code / 128.f; } else { code = CLAMP(lrintf(512 - 512 / MIN(all, 16)), 0, 480); an = 512.f / (512 - code); }
+	int d = CLAMP(lrintf(256 * all / an), 256, 1024); ppp_set_ctrl(c->sfd, V4L2_CID_DIGITAL_GAIN, d); c->tgain = an * d / d0;
 	ppp_set_ctrl(c->sfd, V4L2_CID_VBLANK, vb); ppp_set_ctrl(c->sfd, V4L2_CID_EXPOSURE, lines); ppp_set_ctrl(c->sfd, V4L2_CID_ANALOGUE_GAIN, code);
 	c->tus = lines * c->line_us; c->settle = 4;
 }
 /* Short times first for hand-held use; whole 10 ms steps avoid lamp flicker.
  * tmax follows the measured hand movement. */
-void ppp_program(float ev, float tmax, float *us, float *gain)
+void ppp_program(PppCamera *c, float ev, float tmax, float *us, float *gain)
 {
-	if (ev < 10000) *us = MAX(ev, 40); else { *us = 10000; while (*us < tmax && ev / *us > 6) *us += 10000; if (ev / *us > 28) *us = MIN(ceilf(ev / 28 / 10000) * 10000, 60000); }
-	*gain = CLAMP(ev / *us, 1, 16);
+	const float least = PPP_LEAST_GAIN(c);
+	/* in daylight take more light at a lower gain, as long as the time stays short */
+	if (ev < 10000) *us = MAX(MIN(ev / least, 100 * sqrtf(ev)), 40); else { *us = 10000; while (*us < tmax && ev / *us > 6) *us += 10000; if (ev / *us > 28) *us = MIN(ceilf(ev / 28 / 10000) * 10000, 60000); }
+	*gain = CLAMP(ev / *us, least, 16);
 }
 float ppp_slide(const guint16 *a, const guint16 *b, int n, int R, int *sure)
 { /* shift between two brightness profiles, in bins */
@@ -134,7 +141,7 @@ static void meter(PppCamera *c, Buf *b)
 	if (c->tapped && rn) { float m = MAX(roi / rn - c->m->eng->black, .5f), g = .36f * 239 / m; f = CLAMP(g, f * .4f, f * 2.5f); }
 	/* the total stays while brightness is right, but its split follows the hand */
 	if (f > .88f && f < 1.14f) f = 1;
-	float us, gain, ev = CLAMP(c->tus * c->tgain * CLAMP(f, .2f, 6.f), 40.f, 960000.f); ppp_program(ev, c->tmax, &us, &gain);
+	float us, gain, ev = CLAMP(c->tus * c->tgain * CLAMP(f, .2f, 6.f), 40.f, 960000.f); ppp_program(c, ev, c->tmax, &us, &gain);
 	if (fabsf(us / c->tus - 1) > .05f || fabsf(gain / c->tgain - 1) > .05f) ppp_expose(c, us, gain);
 }
 
@@ -359,7 +366,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 		c->saved_us = c->tus; c->saved_gain = c->tgain; float ev = c->tus * c->tgain, us, gain;
 		if (mode == PPP_MODE_TRIPOD) { us = CLAMP(ev / 1.5f, 40.f, 200000.f); s->target = 16; } else { us = CLAMP(ev / 4, 40.f, 60000.f); s->target = 14; }
 		if (us > 10000) us = floorf(us / 10000) * 10000;
-		gain = CLAMP(ev / us, 1, 16); ppp_expose(c, us, gain); s->fixed = TRUE; c->want = s; c->wskip = 1; g_mutex_unlock(&c->lock); return;
+		gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); ppp_expose(c, us, gain); s->fixed = TRUE; c->want = s; c->wskip = 1; g_mutex_unlock(&c->lock); return;
 	}
 	/* newest frames first, as long as exposure is the same and the lens was at rest */
 	Copy *k = g_new0(Copy, 1); k->c = c; k->s = s; const Buf *l = &c->b[c->held[c->nheld - 1]]; s->us = l->us; s->gain = l->gain; int keep = c->nfrozen ? 0 : c->nheld; /* the previous burst is still being copied: take the next frames */
@@ -496,6 +503,7 @@ void ppp_camera_free(PppCamera *c)
 	if (c->lfd >= 0) last_focus = c->fpos; ppp_video_free(c);
 	int t = CAPTURE; if (c->vfd >= 0) ioctl(c->vfd, VIDIOC_STREAMOFF, &t);
 	for (int i = 0; i < NBUF; i++) { if (c->b[i].map) munmap(c->b[i].map, c->b[i].len); if (c->b[i].fd >= 0) close(c->b[i].fd); }
+	if (c->sfd >= 0) ppp_set_ctrl(c->sfd, V4L2_CID_DIGITAL_GAIN, PPP_DIGITAL(c)); /* what other programs expect */
 	if (c->vfd >= 0) close(c->vfd); if (c->sfd >= 0) close(c->sfd); if (c->lfd >= 0) close(c->lfd); if (c->pfd >= 0) close(c->pfd);
 	g_free(c->failure); g_mutex_clear(&c->lock); g_free(c);
 }

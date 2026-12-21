@@ -33,5 +33,6 @@ int ppp_get_pending(void);                            /* photos being developed;
 gboolean ppp_camera_record(PppCamera *c, const char *path, int orientation, GError **error);   /* video mode only */
 void ppp_camera_stop_recording(PppCamera *c, PppDone done, gpointer data);
 void ppp_camera_set_steadiness(PppCamera *c, int level);   /* video: 0 off, 1 standard, 2 strong; not while recording */
+void ppp_camera_sum(PppCamera *c, const char *path, int n, int flat, int pedestal, int noflt, int dpf);
 gboolean ppp_camera_dump(PppCamera *c, const char *path, int n);          /* experiment: raw NV12 frames of the video pipeline */
 double ppp_camera_get_recorded(PppCamera *c);          /* seconds, or -1 */

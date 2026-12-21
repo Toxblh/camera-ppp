@@ -36,6 +36,8 @@ typedef struct {
 #define FOCUS_MAX 700
 #define PD_STEP 62.f            /* lens steps per pixel of phase shift */
 #define PD_GOOD .14f
+#define PPP_DIGITAL(c) ((c)->m->front ? 512 : 1024)   /* the drivers' digital gain, 256 being one; see ppp_expose */
+#define PPP_LEAST_GAIN(c) (256.f / PPP_DIGITAL(c))
 #define NOISE_FLOOR 1.5f
 
 typedef struct { guint8 *map; size_t len; int fd; float us, gain; int focus; guint seq; gboolean steady; float mean; } Buf;
@@ -66,7 +68,7 @@ int ppp_set_ctrl(int fd, guint id, int v);
 int ppp_get_ctrl(int fd, guint id);
 gboolean ppp_setup(PppCamera *c, GError **error);
 void ppp_expose(PppCamera *c, float us, float gain);
-void ppp_program(float ev, float tmax, float *us, float *gain);
+void ppp_program(PppCamera *c, float ev, float tmax, float *us, float *gain);
 float ppp_slide(const guint16 *a, const guint16 *b, int n, int range, int *sure);
 void ppp_lens(PppCamera *c, int pos);
 guint ppp_program_gl(const char *vs, const char *fs, GError **error);
