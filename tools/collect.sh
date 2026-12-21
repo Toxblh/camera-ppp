@@ -1,6 +1,6 @@
 #!/bin/sh
 # on the computer: run tools/test-all.sh on the phone and make build-mac/ui.jpg from its screenshots
-cd "$(dirname "$0")/.."; P=toxblh@192.168.5.60
+cd "$(dirname "$0")/.."; P=${PPP_HOST:?set PPP_HOST=user@phone}
 ssh -n $P 'export XDG_RUNTIME_DIR=/run/user/$(id -u); rm -f /tmp/test-all.log; systemctl --user stop ppp-test 2>/dev/null; systemd-run --user --quiet --collect -u ppp-test -p StandardOutput=file:/tmp/test-all.log -p StandardError=file:/tmp/test-all.log ~/git/camera-ppp/tools/test-all.sh'
 sleep "${1:-88}"; ssh -n $P 'cat /tmp/test-all.log'; scp -q "$P:/tmp/v-*.png" build-mac/
 ../ppp-camera-lab/.venv/bin/python - <<'P'

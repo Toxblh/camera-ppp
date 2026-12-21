@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Show colours on this screen, read them back through the phone (/tmp/ppp-cells). run.py OUT.npz"""
-import json,subprocess,sys,time,urllib.request,numpy as np
-PH='toxblh@192.168.5.60'; T=np.dtype([('t','<i8'),('us','<f4'),('gain','<f4'),('settle','<f4'),('front','<f4'),('c','<f4',(48,64,3))])
+import json,os,subprocess,sys,time,urllib.request,numpy as np
+PH=os.environ['PPP_HOST']; T=np.dtype([('t','<i8'),('us','<f4'),('gain','<f4'),('settle','<f4'),('front','<f4'),('c','<f4',(48,64,3))])
 def call(p,d=None): return json.loads(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8765'+p,json.dumps(d).encode() if d is not None else None)).read())
 def show(**k):
     i=call('/set',k)

@@ -1,6 +1,30 @@
 # Camera-PPP
 
-Camera for the PinePhone Pro: Vala and libadwaita on top of a small C engine. No libcamera.
+Camera for the PinePhone Pro (and only for it): Vala and libadwaita on top of a small C engine. No libcamera.
+
+- Photos from 8 to 16 merged RAW frames, 12.4 MP rear and 7.7 MP front; Night and Tripod modes
+- Phase-detection autofocus, tap to focus, brightness slider, zoom
+- 1080p30 H.264 video with sound and three levels of electronic stabilisation
+- Sensor calibration: cover the lens, the app finds the defective pixels of your phone
+
+The interface is in Russian for now.
+
+## Install
+Take `camera-ppp-1.0.0-aarch64.tar.gz` from the releases:
+
+```sh
+tar xf camera-ppp-1.0.0-aarch64.tar.gz && cd camera-ppp-1.0.0 && ./install.sh   # into ~/.local
+```
+
+It is built on ALT Linux p11 and needs GTK 4.12+, libadwaita 1.4+, libepoxy, libjpeg-turbo, GStreamer 1.x with
+the good, bad and fdk-aac plugins, and a kernel with the `imx258`, `ov8858`, `dw9714` and `rkisp1` drivers.
+The user must be allowed to open `/dev/video*` and `/dev/media*` (usually the `video` group). Other distributions may
+need a build from source: `meson setup build --prefix=$HOME/.local && ninja -C build install`.
+
+**Video recording** also needs an H.264 encoder node named `enc-h264` (RK3399 VEPU2, see
+[luch-hantro-enc](https://github.com/Luch-stream/luch-hantro-enc)). Mainline kernels do not have one; photos work without it.
+
+Run Settings, "Калибровка матрицы" once for each camera: the built-in defect list belongs to the author's phone.
 
 ## How it works
 - **Photo**: full RAW stream (rear 4208x3120 at 29 fps) into a ring of 24 buffers. The GPU reads the
@@ -16,6 +40,7 @@ Camera for the PinePhone Pro: Vala and libadwaita on top of a small C engine. No
 `tools/gen-calib.py` from ../ppp-camera-lab and `tools/front.npz` (`tools/fit-front.py`).
 
 ## Tools
+Set `PPP_HOST=user@phone` first.
 - `deploy.sh`: copy to the phone, build, install into ~/.local
 - `tools/t.sh`: develop the recorded lab bursts on the computer
 - `tools/video.sh`: record on the phone and check the film; `tools/collect.sh`: screenshots of all modes
@@ -31,10 +56,11 @@ Camera for the PinePhone Pro: Vala and libadwaita on top of a small C engine. No
   (standard / strong), rolling shutter wobble 2.24 -> 0.84 / 0.77 px.
 - Dark calibration of the rear sensor: 12278 defects, 4138 of the 4159 found earlier in the lab.
 
-## Needs
-- The H.264 node `enc-h264` of the hantro driver installed on this phone (Luch-stream/luch-hantro-enc work).
-
 ## Not verified or missing
 - Stabilisation on a real walk, flicker after the exposure fix.
-- Colour is fitted to one lamp-lit scene; daylight is only an estimate.
+- Colour: fitted to a lamp-lit scene and to a D65 screen (rear camera only), not yet checked in real daylight.
 - Zoom in video, 60 fps viewfinder, roll and rolling shutter correction.
+- Heat: near 75 C the phone halves the GPU clock and video drops to about 22 fps.
+
+## License
+GPL-3.0-or-later. `tools/imx258.yaml` and `tools/ov8858.yaml` come from libcamera (CC0-1.0).

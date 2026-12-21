@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>ru.toxblh.CameraPPP</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Camera-PPP</name>
+  <summary>Computational photography for the PinePhone Pro</summary>
+  <description>
+    <p>Takes several RAW frames for every photo, aligns and merges them on the phone. Records stabilised 1080p video with the hardware encoder.</p>
+  </description>
+  <launchable type="desktop-id">ru.toxblh.CameraPPP.desktop</launchable>
+  <url type="homepage">https://github.com/Toxblh/camera-ppp</url>
+  <developer id="ru.toxblh"><name>Anton Palgunov</name></developer>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="1.0.0" date="2026-12-21"/></releases>
+</component>

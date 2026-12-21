@@ -1,4 +1,4 @@
-project('camera-ppp', ['c', 'vala'], version: '0.1.0', meson_version: '>= 1.0',
+project('camera-ppp', ['c', 'vala'], version: '1.0.0', license: 'GPL-3.0-or-later', meson_version: '>= 1.0',
   default_options: ['buildtype=release', 'c_std=gnu11', 'warning_level=1'])
 cc = meson.get_compiler('c')
 gnome = import('gnome')
@@ -16,3 +16,4 @@ executable('camera-ppp', 'src/main.vala', 'src/window.vala', 'src/viewfinder.val
 configure_file(input: 'data/ru.toxblh.CameraPPP.desktop', output: 'ru.toxblh.CameraPPP.desktop', configuration: {'bindir': get_option('prefix') / get_option('bindir')},
   install: true, install_dir: get_option('datadir') / 'applications')
 install_data('data/ru.toxblh.CameraPPP.svg', install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')
+install_data('data/ru.toxblh.CameraPPP.metainfo.xml', install_dir: get_option('datadir') / 'metainfo')
