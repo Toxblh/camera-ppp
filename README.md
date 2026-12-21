@@ -2,12 +2,26 @@
 
 Camera for the PinePhone Pro (and only for it): Vala and libadwaita on top of a small C engine. No libcamera.
 
+<img src="docs/viewfinder.jpg" width="270" align="right" alt="Viewfinder: zoom, modes, shutter, last photo, camera switch">
+
 - Photos from 8 to 16 merged RAW frames, 12.4 MP rear and 7.7 MP front; Night and Tripod modes
 - Phase-detection autofocus, tap to focus, brightness slider, zoom
 - 1080p30 H.264 video with sound and three levels of electronic stabilisation
 - Sensor calibration: cover the lens, the app finds the defective pixels of your phone
 
 The interface is in Russian for now.
+
+### One frame against eight
+Crops at full size, same burst, same developing: lamp light, 1/17 s, ISO 400, phone on a stand.
+
+![Left: one RAW frame, noisy. Right: eight frames merged, buttons and lettering readable](docs/merge.jpg)
+
+### What the numbers say
+| | Without | With |
+|---|---|---|
+| Focus from far off, lit scene | about 10 s, contrast sweep | 0.3-0.5 s, phase pixels |
+| Video shake, synthetic hand movement | 2.46 px | 0.71 px standard, 0.65 px strong |
+| Rolling shutter wobble, same test | 2.24 px | 0.84 px standard, 0.77 px strong |
 
 ## Install
 Take `camera-ppp-1.0.0-aarch64.tar.gz` from the releases:
