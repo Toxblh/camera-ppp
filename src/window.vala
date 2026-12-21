@@ -45,6 +45,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private bool front;
 	private Gtk.Button flip;
 	private Gtk.Box zooms;
+	private Gtk.Box levels;
+	private Gtk.ToggleButton[] level_buttons = {};
 	private uint seen;
 	private uint tick;
 	private uint count_source;
@@ -102,7 +104,23 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 			zoom_buttons += b;
 			zooms.append (b);
 		}
+		levels = new Gtk.Box (HORIZONTAL, 4) { halign = CENTER, valign = END, margin_bottom = 12, visible = false };
+		levels.add_css_class ("zooms");
+		levels.add_css_class ("levels");
+		string[] names = { "Без стаб.", "Стандарт", "Максимум" };
+		for (int i = 0; i < names.length; i++) {
+			var n = i;
+			var b = new Gtk.ToggleButton.with_label (names[i]) { valign = CENTER, tooltip_text = "Стабилизация" };
+			b.clicked.connect (() => {
+				settings.steadiness = n;
+				show_levels ();
+			});
+			level_buttons += b;
+			levels.append (b);
+		}
+		show_levels ();
 		var layers = new Gtk.Overlay () { child = view };
+		layers.add_overlay (levels);
 		layers.add_overlay (details);
 		layers.add_overlay (hint);
 		layers.add_overlay (zooms);
@@ -207,6 +225,12 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 				camera.move_lens (v.get_int32 ());
 		});
 		add_action (a);
+		a = new SimpleAction ("steadiness", VariantType.INT32);
+		a.activate.connect ((v) => {
+			settings.steadiness = v.get_int32 ().clamp (0, 2);
+			show_levels ();
+		});
+		add_action (a);
 		a = new SimpleAction ("flip", null);
 		a.activate.connect (() => flip.clicked ());
 		add_action (a);
@@ -308,6 +332,13 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		}
 	}
 
+	private void show_levels () {
+		for (int i = 0; i < level_buttons.length; i++)
+			level_buttons[i].active = i == settings.steadiness;
+		if (camera != null)
+			camera.set_steadiness (settings.steadiness);
+	}
+
 	private void show_timer () {
 		int s = settings.seconds ();
 		if (s == 0)
@@ -338,7 +369,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	}
 
 	private async void calibrate () {
-		var ask = new Adw.AlertDialog ("Закройте объектив", "Прижмите ладонь или положите телефон камерой на стол. Камера снимет чёрный кадр и запомнит светящиеся пиксели.");
+		var ask = new Adw.AlertDialog ("Закройте объектив", "Положите телефон камерой на мягкую ткань или плотно накройте объектив. Камера снимет чёрный кадр и запомнит светящиеся пиксели.");
 		ask.add_response ("cancel", "Отмена");
 		ask.add_response ("go", "Начать");
 		ask.default_response = "go";
@@ -368,6 +399,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		}
 		view.attach (camera);
 		zooms.visible = mode != VIDEO;
+		levels.visible = mode == VIDEO;
+		camera.set_steadiness (settings.steadiness);
 		if (mode == VIDEO)
 			shutter.add_css_class ("video");
 		else
@@ -506,7 +539,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private void film () {
 		if (camera.get_recorded () >= 0) {
 			shutter.remove_css_class ("recording");
-			modes.sensitive = flip.sensitive = true;
+			modes.sensitive = flip.sensitive = levels.sensitive = true;
 			camera.stop_recording ((p, error, seconds, frames) => {
 				if (error != null)
 					toasts.add_toast (new Adw.Toast (error));
@@ -526,7 +559,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		}
 		buzz ();
 		shutter.add_css_class ("recording");
-		modes.sensitive = flip.sensitive = false;
+		modes.sensitive = flip.sensitive = levels.sensitive = false;
 	}
 
 	private void video_done (string path) {

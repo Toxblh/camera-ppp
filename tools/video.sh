@@ -1,6 +1,6 @@
 #!/bin/sh
 # on the computer: record on the phone, fetch the film, check it
 cd "$(dirname "$0")/.."; P=toxblh@192.168.5.60
-ssh -n $P "export XDG_RUNTIME_DIR=/run/user/\$(id -u); systemd-run --user --quiet --collect --wait -u ppp-test-\$(date +%s) -p StandardOutput=file:/tmp/tv.log -p StandardError=file:/tmp/tv.log ~/git/camera-ppp/tools/test-video.sh ${1:-12}; cat /tmp/tv.log"
+ssh -n $P "export XDG_RUNTIME_DIR=/run/user/\$(id -u); rm -f /tmp/tv.log; systemd-run --user --quiet --collect --wait -u ppp-test-\$(date +%s) -p StandardOutput=file:/tmp/tv.log -p StandardError=file:/tmp/tv.log ~/git/camera-ppp/tools/test-video.sh ${1:-12}; cat /tmp/tv.log"
 rm -rf build-mac/v; mkdir -p build-mac/v; F=$(ssh -n $P 'ls -t ~/Видео/Camera-PPP/*.mp4 | head -1'); scp -q "$P:$F" build-mac/v/last.mp4; ls -la build-mac/v/last.mp4; python3 tools/fps.py build-mac/v/last.mp4
 ffmpeg -v error -y -ss 5 -i build-mac/v/last.mp4 -frames:v 1 build-mac/v.png; sips -Z 1300 build-mac/v.png >/dev/null; ffmpeg -hide_banner -i build-mac/v/last.mp4 -af volumedetect -vn -f null - 2>&1 | grep mean_volume

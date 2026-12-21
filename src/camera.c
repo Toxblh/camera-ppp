@@ -92,11 +92,21 @@ float ppp_slide(const guint16 *a, const guint16 *b, int n, int R, int *sure)
 	double m = 0; for (int i = 0; i <= 2 * R; i++) m += c[i] / (2 * R + 1); *sure = m > best * 1.6 && ma > n * 4; if (bi == 0 || bi == 2 * R) { *sure = 0; return 0; }
 	double d = c[bi - 1] - 2 * c[bi] + c[bi + 1]; return bi - R + (d > 0 ? .5 * (c[bi - 1] - c[bi + 1]) / d : 0);
 }
+/* touch /tmp/ppp-cells: every third frame leaves 64x48 mean colours in sensor units (tools/chart) */
+static void cells_probe(PppCamera *c, const Buf *b)
+{
+	static int fd = -2; if (fd == -2) fd = open("/tmp/ppp-cells", O_WRONLY | O_APPEND); if (fd < 0 || c->seq % 3) return;
+	const PppEngine *e = c->m->eng; static float o[48][64][3]; const int w = e->w / 64 & ~1, h = e->h / 48 & ~1; guint8 r[2][160];
+	for (int j = 0; j < 48; j++) for (int i = 0; i < 64; i++) { guint32 s[3] = { 0 }; int n = 0; for (int y = 2; y < h - 2; y += 6) { for (int k = 0; k < 2; k++) memcpy(r[k], b->map + (size_t) (c->m->oy + j * h + (y & ~1) + k) * c->stride + (size_t) (c->m->ox + i * w) * 2, w * 2); for (int x = 0; x < w; x += 2) { s[0] += r[0][2 * x]; s[1] += r[0][2 * x + 2] + r[1][2 * x]; s[2] += r[1][2 * x + 2]; n++; } } o[j][i][0] = s[0] / (float) n - e->black; o[j][i][1] = s[1] / (2.f * n) - e->black; o[j][i][2] = s[2] / (float) n - e->black; }
+	struct { gint64 t; float us, gain, settle, front; } hd = { g_get_real_time(), c->us, c->gain, c->settle, c->m->front }; if (write(fd, &hd, sizeof hd) < 0 || write(fd, o, sizeof o) < 0) fd = -1;
+}
 static void movement(PppCamera *c, const Buf *b, double ms)
 {
 	guint16 r[192] = { 0 }, k[256]; guint32 col[256] = { 0 }; guint8 row[4096]; const int x0 = (c->w - 2048) / 2 & ~1, y0 = (c->h - 1536) / 2 & ~1;
 	for (int i = 0; i < 192; i++) { memcpy(row, b->map + (size_t) (y0 + i * 8 + 1) * c->stride + x0 * 2, sizeof row); guint32 s = 0; for (int x = 0; x < 256; x++) { guint32 v = row[16 * x] + row[16 * x + 4] + row[16 * x + 8] + row[16 * x + 12]; col[x] += v; s += v; } r[i] = s >> 4; }
 	for (int i = 0; i < 256; i++) k[i] = col[i] >> 2;
+	/* touch /tmp/ppp-rows to record row brightness of every frame (tools/flicker.py) */
+	static int probe = -2; if (probe == -2) probe = open("/tmp/ppp-rows", O_WRONLY | O_APPEND); if (probe >= 0) { float head[4] = { c->us, c->gain, c->settle, c->level / MAX(b->mean, .1f) }; gint64 at = c->last; if (write(probe, &at, 8) < 0 || write(probe, head, sizeof head) < 0 || write(probe, r, sizeof r) < 0) probe = -1; }
 	if (c->pvalid && !c->settle && ms > 5 && ms < 200) { int p, q; float dx = ppp_slide(c->pcol, k, 256, 20, &p), dy = ppp_slide(c->prow, r, 192, 20, &q); if (!p) dx = 0; if (!q) dy = 0; float v = hypotf(dx, dy) * 8 / ms; c->px += dx * 8; c->py += dy * 8; if (p || q) c->speed += (v > c->speed ? .5f : .12f) * (v - c->speed); }
 	/* smoothed path for the zoomed viewfinder */
 	c->sx += .06f * (c->px - c->sx); c->sy += .06f * (c->py - c->sy);
@@ -119,8 +129,8 @@ static void meter(PppCamera *c, Buf *b)
 	if (c->tapped && rn) { float m = MAX(roi / rn - c->m->eng->black, .5f), g = .36f * 239 / m; f = CLAMP(g, f * .4f, f * 2.5f); }
 	/* the total stays while brightness is right, but its split follows the hand */
 	if (f > .88f && f < 1.14f) f = 1;
-	float us, gain, ev = CLAMP(MAX(c->tev, 40) * CLAMP(f, .2f, 6.f), 40.f, 960000.f); ppp_program(ev, c->tmax, &us, &gain);
-	if (fabsf(us / c->tus - 1) > .05f || fabsf(gain / c->tgain - 1) > .05f) { float got = us * gain; ppp_expose(c, us, gain); c->tev = f == 1 ? c->tev : got; }
+	float us, gain, ev = CLAMP(c->tus * c->tgain * CLAMP(f, .2f, 6.f), 40.f, 960000.f); ppp_program(ev, c->tmax, &us, &gain);
+	if (fabsf(us / c->tus - 1) > .05f || fabsf(gain / c->tgain - 1) > .05f) ppp_expose(c, us, gain);
 }
 
 /* ---- focus ---- */
@@ -232,24 +242,35 @@ static gboolean finished(gpointer p)
 {
 	Shot *s = p; g_atomic_int_add(&pending, -1); if (s->done) s->done(s->path, s->error, s->secs, s->used, s->data); g_free(s->path); g_free(s->error); g_free(s); return G_SOURCE_REMOVE;
 }
-static char *defect_file(const Model *m) { return g_strdup_printf("%s/camera-ppp/defects-%s", g_get_user_data_dir(), m->sensor); }
+static char *defect_file(const Model *m) { return g_strdup_printf("%s/camera-ppp/dark-%s", g_get_user_data_dir(), m->sensor); }
 static void defects_load(const Model *m)
 {
 	static gboolean loaded[2]; if (loaded[m->front]) return; loaded[m->front] = TRUE; g_autofree char *f = defect_file(m); char *d; gsize n;
 	if (g_file_get_contents(f, &d, &n, NULL)) m->eng->set_defects((const unsigned *) d, n / sizeof(unsigned)); /* kept for good */
 }
+static int by_value(const void *a, const void *b) { return *(const int *) a - *(const int *) b; }
 static void calibrate(Shot *s)
 {
-	const int w = s->m->eng->w, h = s->m->eng->h; size_t n = (size_t) w * h; guint16 *sum = g_malloc0(n * 2); double mean = 0;
-	for (int i = 0; i < s->n; i++) for (size_t k = 0; k < n; k++) sum[k] += s->f[i][k];
-	for (size_t k = 0; k < n; k += 97) mean += sum[k]; mean = mean / (n / 97 + 1) / s->n; if (mean > 30) { s->error = g_strdup("Слишком светло: закройте объектив плотнее"); g_free(sum); return; }
-	/* compare the mean of all frames with the neighbours of the same colour */
-	GArray *bad = g_array_new(FALSE, FALSE, sizeof(unsigned)); const int t = 5 * s->n / 2;
-	for (int y = 2; y < h - 2; y++) for (int x = 2; x < w - 2; x++) { size_t k = (size_t) y * w + x; int a = sum[k - 2], b = sum[k + 2], c = sum[k - 2 * w], d = sum[k + 2 * w], lo = MIN(MIN(a, b), MIN(c, d)), hi = MAX(MAX(a, b), MAX(c, d)), m = (a + b + c + d - lo - hi) / 2; if (ABS(sum[k] - m) > t) { unsigned v = k; g_array_append_val(bad, v); } }
-	g_autofree char *f = defect_file(s->m), *dir = g_path_get_dirname(f); g_mkdir_with_parents(dir, 0755); GError *e = NULL;
-	if (bad->len > n / 200) s->error = g_strdup("Матрица видит свет: закройте объектив плотнее"); else if (!g_file_set_contents(f, bad->data, bad->len * sizeof(unsigned), &e)) { s->error = g_strdup(e->message); g_error_free(e); }
-	else { g_free(s->path); s->path = g_strdup_printf("Найдено дефектных пикселей: %u", bad->len); s->m->eng->set_defects((const unsigned *) bad->data, bad->len); g_array_free(bad, FALSE); bad = NULL; }
-	g_message("dark frame: mean %.1f, %s", mean, s->error ? s->error : s->path); if (bad) g_array_free(bad, TRUE); g_free(sum);
+	/* First half at the lowest sensitivity and a long exposure: only true defects stand out.
+	 * Second half at medium sensitivity: those that wake up in the evening. */
+	const int w = s->m->eng->w, h = s->m->eng->h, half = s->n / 2; size_t n = (size_t) w * h; guint8 *mark = g_malloc0(n); guint16 *sum = g_malloc(n * 2); int count[2] = { 0 }; double mean[2]; float limit[2];
+	for (int p = 0; p < 2 && !s->error; p++) {
+		memset(sum, 0, n * 2); for (int i = 0; i < half; i++) for (size_t k = 0; k < n; k++) sum[k] += s->f[p * half + i][k];
+		double m = 0; for (size_t k = 0; k < n; k += 97) m += sum[k]; mean[p] = m / (n / 97 + 1) / half - s->m->eng->black; if (mean[p] > 4) { s->error = g_strdup("Слишком светло: закройте объектив плотнее"); break; }
+#define REST(k) ({ int a = sum[k - 2], b = sum[k + 2], c = sum[k - 2 * w], d = sum[k + 2 * w]; sum[k] - (a + b + c + d - MIN(MIN(a, b), MIN(c, d)) - MAX(MAX(a, b), MAX(c, d))) / 2; })
+		/* spread of ordinary pixels, from the middle half of a sample */
+		enum { NS = 40000 }; int *q = g_new(int, NS); for (int i = 0; i < NS; i++) { size_t k = (size_t) (2 + i * 7919ull % (h - 4)) * w + 2 + i * 104729ull % (w - 4); q[i] = REST(k); } qsort(q, NS, sizeof *q, by_value); float sd = MAX((q[NS * 3 / 4] - q[NS / 4]) / 1.35f, .5f); g_free(q);
+		int t = lrintf(MAX(8 * sd, 1.5f * half)); limit[p] = t / (float) half;
+		for (int y = 2; y < h - 2; y++) for (int x = 2; x < w - 2; x++) { size_t k = (size_t) y * w + x; int r = REST(k); if (ABS(r) > t) { if (!mark[k]) count[p]++; mark[k] = 1; } }
+	}
+	if (!s->error && count[0] + count[1] > (int) (n / 300)) s->error = g_strdup("На матрицу попадает свет: закройте объектив плотнее");
+	if (!s->error) {
+		GArray *bad = g_array_new(FALSE, FALSE, sizeof(unsigned)); for (size_t k = 0; k < n; k++) if (mark[k]) { unsigned v = k; g_array_append_val(bad, v); }
+		g_autofree char *f = defect_file(s->m), *dir = g_path_get_dirname(f); g_mkdir_with_parents(dir, 0755); GError *e = NULL;
+		if (!g_file_set_contents(f, bad->data, bad->len * sizeof(unsigned), &e)) { s->error = g_strdup(e->message); g_error_free(e); g_array_free(bad, TRUE); }
+		else { g_free(s->path); s->path = g_strdup_printf("Готово. Дефектных пикселей: %u", bad->len); s->m->eng->set_defects((const unsigned *) bad->data, bad->len); g_array_free(bad, FALSE); }
+	}
+	g_message("dark frames: level %.2f and %.2f, limits %.1f and %.1f, %d + %d defects, %s", mean[0], s->error ? 0 : mean[1], limit[0], limit[1], count[0], count[1], s->error ? s->error : "saved"); g_free(sum); g_free(mark);
 }
 static void work(gpointer p, gpointer data)
 {
@@ -305,9 +326,10 @@ static gpointer run(gpointer p)
 		g_mutex_unlock(&c->lock);
 		if (w) { /* tripod: copy while the next frame is being exposed */
 			w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); if (!w->n && !w->dark) quick(c, w, w->f[0], c->white); w->n++; w->us = q->us; w->gain = q->gain;
+			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
 			if (w->n == w->target) { g_mutex_lock(&c->lock); c->want = NULL; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); submit(w); }
 		}
-		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms); focus(c, q);
+		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms); cells_probe(c, q); focus(c, q);
 		if (c->seq % (c->seq < 40 ? 8 : 24) == 1) { float rg, bg; g_mutex_unlock(&c->lock); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, 2, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : .25f; c->rg += a * (rg - c->rg); c->bg += a * (bg - c->bg); }
 		c->held[c->nheld++] = b.index;
 		while (c->nheld > 2 && (c->nheld > HOLD || c->nheld + c->nfrozen > c->nb - 5)) { queue(c, c->held[0]); memmove(c->held, c->held + 1, --c->nheld * sizeof *c->held); }
@@ -346,13 +368,13 @@ void ppp_camera_calibrate(PppCamera *c, PppDone done, gpointer data)
 {
 	Shot *s = g_new0(Shot, 1); s->m = c->m; s->path = g_strdup(""); s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending); g_mutex_lock(&c->lock);
 	if (c->video || c->failure || c->want || c->nfrozen) { s->error = g_strdup("Камера занята"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
-	s->dark = s->fixed = TRUE; s->target = 16; c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, 60000, 16); c->want = s; c->wskip = 2; g_mutex_unlock(&c->lock);
+	s->dark = s->fixed = TRUE; s->target = 24; c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, 100000, 1); c->want = s; c->wskip = 2; g_mutex_unlock(&c->lock);
 }
 
 /* ---- preview ---- */
 const char *PPP_VS = "#version 300 es\nout vec2 p;void main(){p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}";
 /* p is the widget, y up. The sensor sits a quarter turn off the portrait screen. */
-static const char *FSRC = "#version 300 es\nprecision highp float;in vec2 p;out vec4 o;uniform sampler2D raw,lens,tone;uniform vec3 wb;uniform mat3 m;uniform float k,black;uniform mat3x2 map;uniform vec2 px,size,off;uniform ivec2 org;uniform bool rear;"
+static const char *FSRC = "#version 300 es\nprecision highp float;in vec2 p;out vec4 o;uniform sampler2D raw,lens,tone;uniform vec3 wb;uniform mat3 m;uniform float k,black;uniform mat3x2 map;uniform vec2 px,size,off;uniform ivec2 org;uniform bool rear;uniform sampler2D before;uniform float fresh;"
 	/* phase pixels (rear sensor, known places) see half the light: use the other green */
 	"bool ph(ivec2 q){int y=q.y&31,x=q.x&15;return rear&&((y==0&&x==9)||(y==16&&x==1)||(y==13&&x==2)||(y==29&&x==10));}"
 	"float green(ivec2 q){ivec2 i=q+ivec2(1,0),j=q+ivec2(0,1);float a=texelFetch(raw,i,0).r,b=texelFetch(raw,j,0).r;return ph(i)?b:ph(j)?a:.5*(a+b);}"
@@ -363,7 +385,9 @@ static const char *FSRC = "#version 300 es\nprecision highp float;in vec2 p;out 
 	"c=max(m*c*k,0.);float l=dot(c,vec3(.2126,.7152,.0722))+1e-4;float L=log2(l);c*=exp2(texture(tone,vec2((L+12.)/16.,.5)).r+.3*(L+1.))/l;"
 	"float x=max(c.r,max(c.g,c.b));if(x>.8)c=mix(c*(.8+.2*(1.-exp((.8-x)*5.)))/x,vec3(1.),clamp((x-1.)*.6,0.,1.));"
 	/* vibrance for the screen only: pale colours gain, vivid ones hardly */
-	"float y=dot(c,vec3(.2126,.7152,.0722)),t=(max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b)))/(max(c.r,max(c.g,c.b))+1e-3);c=max(mix(vec3(y),c,1.+.28*(1.-t)*smoothstep(0.,.25,t)+.06),0.);o=vec4(pow(c,vec3(1./2.2)),1.);}";
+	"float y=dot(c,vec3(.2126,.7152,.0722)),t=(max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b)))/(max(c.r,max(c.g,c.b))+1e-3);c=max(mix(vec3(y),c,1.+.28*(1.-t)*smoothstep(0.,.25,t)+.06),0.);c=pow(c,vec3(1./2.2));"
+	/* running average against shimmering noise; whatever really changed is taken at once */
+	"vec3 b=texelFetch(before,ivec2(gl_FragCoord.xy),0).rgb,e=abs(c-b);float z=max(fresh,smoothstep(.10,.28,max(e.r,max(e.g,e.b))));o=vec4(mix(b,c,z),1.);}";
 guint ppp_program_gl(const char *vs, const char *fs, GError **error)
 {
 	GLuint p = glCreateProgram(); GLint ok; char log[512] = "";
@@ -404,18 +428,23 @@ gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
 	float room = CLAMP((z - 1.3f) * .5f, 0, 1) * .5f * (1 - 1 / z) * .5f, ox = CLAMP((c->px - c->sx) / c->w, -room, room), oy = CLAMP((c->py - c->sy) / c->h, -room, room); mapping(c, z, ox, oy, map); g_mutex_unlock(&c->lock);
 	glViewport(0, 0, w, h); glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); if (i < 0) return TRUE;
 	glActiveTexture(GL_TEXTURE0); if (!c->tex[i] && !import(c, i, error)) return FALSE;
+	GLint screen; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &screen); float fresh = CLAMP(.28f + c->speed * 5, .28f, 1);
+	if (c->hw != w || c->hh != h) { if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); } glGenTextures(2, c->hist); glGenFramebuffers(2, c->hfb); for (int k = 0; k < 2; k++) { glBindTexture(GL_TEXTURE_2D, c->hist[k]); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGB10_A2, w, h); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); glBindFramebuffer(GL_FRAMEBUFFER, c->hfb[k]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->hist[k], 0); } c->hw = w; c->hh = h; fresh = 1; }
+	if (c->hzoom != z || c->hrot != c->rot) fresh = 1; c->hzoom = z; c->hrot = c->rot; c->hnow ^= 1; glBindFramebuffer(GL_FRAMEBUFFER, c->hfb[c->hnow]);
 	float m[9], wb[3]; c->m->eng->color(rg, bg, m, wb);
-	glUseProgram(c->prog); glBindVertexArray(c->vao); glBindTexture(GL_TEXTURE_2D, c->tex[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, c->lens); glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, c->tone);
+	glUseProgram(c->prog); glBindVertexArray(c->vao); glBindTexture(GL_TEXTURE_2D, c->tex[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, c->lens); glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, c->tone); glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, c->hist[!c->hnow]);
 #define U(n) glGetUniformLocation(c->prog, n)
-	glUniform1i(U("raw"), 0); glUniform1i(U("lens"), 1); glUniform1i(U("tone"), 2); glUniform3fv(U("wb"), 1, wb); glUniformMatrix3fv(U("m"), 1, GL_TRUE, m); glUniform1f(U("k"), k); glUniform1f(U("black"), c->m->eng->black);
+	glUniform1i(U("before"), 3); glUniform1f(U("fresh"), fresh); glUniform1i(U("raw"), 0); glUniform1i(U("lens"), 1); glUniform1i(U("tone"), 2); glUniform3fv(U("wb"), 1, wb); glUniformMatrix3fv(U("m"), 1, GL_TRUE, m); glUniform1f(U("k"), k); glUniform1f(U("black"), c->m->eng->black);
 	glUniformMatrix3x2fv(U("map"), 1, GL_FALSE, map); glUniform2f(U("size"), c->m->eng->w, c->m->eng->h); float cut = (c->m->eng->w - c->m->eng->out_w) / 2; glUniform2f(U("off"), cut, cut); glUniform1i(U("rear"), !c->m->front); glUniform2i(U("org"), c->m->ox, c->m->oy);
 	float side = c->rot == 1 ? w / (float) c->h : w / (float) c->w; glUniform2f(U("px"), 1 / side / z, 1 / side / z);
-	glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDrawArrays(GL_TRIANGLES, 0, 3); glBindVertexArray(0); glUseProgram(0); glActiveTexture(GL_TEXTURE0); return TRUE;
+	glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDrawArrays(GL_TRIANGLES, 0, 3);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, c->hfb[c->hnow]); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, screen); glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST); glBindFramebuffer(GL_FRAMEBUFFER, screen); glBindVertexArray(0); glUseProgram(0); glActiveTexture(GL_TEXTURE0); return TRUE;
 }
 void ppp_camera_release_gl(PppCamera *c)
 {
 	if (c->video) { ppp_video_release_gl(c); return; }
 	EGLDisplay d = eglGetCurrentDisplay(); for (int i = 0; i < NBUF; i++) { if (c->tex[i]) glDeleteTextures(1, &c->tex[i]); if (c->img[i]) eglDestroyImageKHR(d, c->img[i]); c->tex[i] = 0; c->img[i] = NULL; }
+	if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); c->hist[0] = 0; c->hw = c->hh = 0; }
 	if (c->gl) { glDeleteProgram(c->prog); glDeleteVertexArrays(1, &c->vao); glDeleteTextures(1, &c->lens); glDeleteTextures(1, &c->tone); c->gl = FALSE; }
 }
 
@@ -441,7 +470,7 @@ char *ppp_camera_describe(PppCamera *c)
 static int last_focus = 240;
 PppCamera *ppp_camera_new(gboolean front, gboolean video, GError **error)
 {
-	PppCamera *c = g_new0(PppCamera, 1); c->m = &MODELS[front ? 1 : 0]; c->video = video; defects_load(c->m); c->vfd = c->sfd = c->lfd = c->pfd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
+	PppCamera *c = g_new0(PppCamera, 1); c->m = &MODELS[front ? 1 : 0]; c->video = video; defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
 	g_mutex_init(&c->lock); c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1;
 	if (!ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }
 	struct v4l2_ext_control x = { .id = V4L2_CID_PIXEL_RATE }; struct v4l2_ext_controls xs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &x };
