@@ -116,7 +116,7 @@ static void movement(PppCamera *c, const Buf *b, double ms)
 	for (int i = 0; i < 256; i++) k[i] = col[i] >> 2;
 	/* touch /tmp/ppp-rows to record row brightness of every frame (tools/flicker.py) */
 	static int probe = -2; if (probe == -2) probe = open("/tmp/ppp-rows", O_WRONLY | O_APPEND); if (probe >= 0) { float head[4] = { c->us, c->gain, c->settle, c->level / MAX(b->mean, .1f) }; gint64 at = c->last; if (write(probe, &at, 8) < 0 || write(probe, head, sizeof head) < 0 || write(probe, r, sizeof r) < 0) probe = -1; }
-	if (c->pvalid && !c->settle && ms > 5 && ms < 200) { int p, q; float dx = ppp_slide(c->pcol, k, 256, 20, &p), dy = ppp_slide(c->prow, r, 192, 20, &q); if (!p) dx = 0; if (!q) dy = 0; float v = hypotf(dx, dy) * 8 / ms; c->px += dx * 8; c->py += dy * 8; c->step = hypotf(dx, dy) * 8; if (p || q) c->speed += (v > c->speed ? .5f : .12f) * (v - c->speed); }
+	if (c->pvalid && !c->settle && ms > 5 && ms < 200) { int p, q; float dx = ppp_slide(c->pcol, k, 256, 20, &p), dy = ppp_slide(c->prow, r, 192, 20, &q); if (!p) dx = 0; if (!q) dy = 0; float v = hypotf(dx, dy) * 8 / ms; c->px += dx * 8; c->py += dy * 8; if (c->tapped) { c->roix = CLAMP(c->roix + dx * 8 / c->w, .05f, .95f); c->roiy = CLAMP(c->roiy + dy * 8 / c->h, .05f, .95f); } /* the chosen spot rides along with the picture */ c->step = hypotf(dx, dy) * 8; if (p || q) c->speed += (v > c->speed ? .5f : .12f) * (v - c->speed); }
 	/* smoothed path for the zoomed viewfinder */
 	c->sx += .06f * (c->px - c->sx); c->sy += .06f * (c->py - c->sy);
 	memcpy(c->prow, r, sizeof r); memcpy(c->pcol, k, sizeof k); c->pvalid = !c->settle;
@@ -192,10 +192,14 @@ static void focus_step(PppCamera *c, const Buf *b)
 	if (c->lfd < 0 || (c->want && (c->want->n || c->want->fixed))) return;
 	if (c->tapped && g_get_monotonic_time() > c->tap_until && c->fstate != PPP_FOCUS_SEEKING) { c->tapped = FALSE; c->roix = c->roiy = .5f; }
 	if (c->fwait) { c->fwait--; return; }
-	if (c->fstate != PPP_FOCUS_SEEKING && c->seq % 2) return;
 	float s, q; gboolean ok = phase(c, b, c->roix, c->roiy, &s, &q); c->pd = s; c->pdconf = q;
-	if (c->fstate != PPP_FOCUS_SEEKING) { /* watch for the scene drifting out of focus */
-		c->foff = ok && q > .3f && fabsf(s) > .6f && c->speed < .25f ? c->foff + 1 : 0; if (c->foff >= 2) { c->foff = 0; c->fstate = PPP_FOCUS_SEEKING; c->fiter = 0; c->sweep = 0; } else return;
+	if (c->fstate != PPP_FOCUS_SEEKING) {
+		/* Follow, as dual-pixel cameras do: every frame, a share of the measured error straight away. The average of the last
+		 * frames must leave a dead zone first, so the lens never hunts on noise; far off, it is a seek from the start. */
+		if (!ok || q < .35f) { c->ftrack *= .5f; return; } c->ftrack = c->ftrack ? .5f * c->ftrack + .5f * s : s;
+		if (fabsf(s) > 2.5f && fabsf(c->ftrack) > 1.5f) { c->fstate = PPP_FOCUS_SEEKING; c->fiter = 0; c->sweep = 0; c->ftrack = 0; return; }
+		if (fabsf(c->ftrack) < .3f) return;
+		int step = lrintf(-c->ftrack * c->slope * .8f); if (step) { ppp_lens(c, CLAMP(c->fpos + step, 120, FOCUS_MAX)); c->ftrack = 0; } return;
 	}
 	if (c->sweep && ok && q > .3f) { c->sweep = 0; c->fiter = 0; } /* the phase woke up on the way: straight to the target */
 	if (c->sweep) {
@@ -207,7 +211,7 @@ static void focus_step(PppCamera *c, const Buf *b)
 	if (ok) {
 		if (fabsf(s) < (c->fiter > 2 ? .3f : c->tapped && !c->fiter ? PD_GOOD : .22f)) { c->fstate = PPP_FOCUS_LOCKED; return; }
 		if (++c->fiter > 7) { c->fstate = fabsf(s) < .5f ? PPP_FOCUS_LOCKED : PPP_FOCUS_FAILED; return; }
-		if (c->fiter == 1) c->slope = PD_STEP; /* steps per pixel depend on distance: learn them from the last move */
+		if (c->fiter == 1 && !c->slope) c->slope = PD_STEP; /* steps per pixel depend on distance: learn them from the last move */
 		else if (c->fpos != c->poslast && fabsf(s - c->plast) > .15f) { float k = (c->fpos - c->poslast) / (s - c->plast); c->slope = k > 0 ? CLAMP(k, 25, 120) : c->slope * .6f; }
 		c->plast = s; c->poslast = c->fpos; int step = lrintf(-s * c->slope); if (!step) step = s > 0 ? -1 : 1; ppp_lens(c, CLAMP(c->fpos + step, 120, FOCUS_MAX)); return;
 	}

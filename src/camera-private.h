@@ -56,7 +56,7 @@ struct _PppCamera {
 	float us, gain, tus, tgain, tev; int settle;       /* exposure now, and frames until it is on the sensor */
 	float mean, level;                            /* brightness of the newest frame, and its slow average */ float rg, bg, white;                          /* light estimate, 97th percentile for display */
 	float roix, roiy; gboolean tapped; gint64 tap_until;
-	PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[8]; float pd, pdconf;
+	PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[8], ftrack; float pd, pdconf;
 	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain;
 	guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy, step; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
 	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev;
