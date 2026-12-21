@@ -8,7 +8,7 @@ Camera for the PinePhone Pro: Vala and libadwaita on top of a small C engine. No
   `process.c` aligns them (tiles, affine plus local flow, sub-pixel), gathers the samples in the
   reference view and develops the result. Night exposes 14 new frames, Tripod 16 at low gain.
 - **Video**: the hardware ISP develops (`video.c` programs it), a 1920x1080 window moves inside a
-  larger canvas against hand shake, the Hantro H.264 encoder writes 30 fps, sound is AAC.
+  larger canvas against hand shake, the Hantro H.264 encoder (driven directly, the GPU draws into its buffers) writes 30 fps, sound is AAC.
 - **Focus**: rear phase pixels, 8 in every 32x32 cell. Contrast search as a fallback and in video.
 - **Developing** runs under SCHED_IDLE and survives closing the window.
 
@@ -26,7 +26,15 @@ Camera for the PinePhone Pro: Vala and libadwaita on top of a small C engine. No
 - Video 12.4 s: 370 frames, 29.98 fps, none dropped.
 - Phase focus: about 0.3-0.5 s from defocus on a lit scene.
 
+- Burst merge on the GPU (`tools/gpu-bench.c`): 5.6 s against 2.1 s on the CPU. Not worth moving.
+- Stabilisation on synthetic hand shake (`tools/test-steady.py`): shake 2.46 -> 0.71 / 0.65 px
+  (standard / strong), rolling shutter wobble 2.24 -> 0.84 / 0.77 px.
+- Dark calibration of the rear sensor: 12278 defects, 4138 of the 4159 found earlier in the lab.
+
+## Needs
+- The H.264 node `enc-h264` of the hantro driver installed on this phone (Luch-stream/luch-hantro-enc work).
+
 ## Not verified or missing
-- Stabilisation, sensor calibration (dark frame) and lamp flicker removal are written, not measured.
+- Stabilisation on a real walk, flicker after the exposure fix.
 - Colour is fitted to one lamp-lit scene; daylight is only an estimate.
 - Zoom in video, 60 fps viewfinder, roll and rolling shutter correction.
