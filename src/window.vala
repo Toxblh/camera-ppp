@@ -9,22 +9,43 @@ interface CameraPpp.Feedback : DBusProxy {
 	public abstract async uint32 trigger_feedback (string app, string event, HashTable<string, Variant> hints, int timeout) throws Error;
 }
 
+[DBus (name = "org.gnome.ScreenSaver")]
+interface CameraPpp.ScreenSaver : DBusProxy {
+	public abstract async void set_active (bool active) throws Error;
+}
+
 public class CameraPpp.Window : Adw.ApplicationWindow {
 	private const int VIDEO = 0;
 	private const int PHOTO = 1;
 	private const string TORCH = "/sys/class/leds/white:flash/brightness";
 	private const string[] MODES = { "Видео", "Фото", "Ночь", "Штатив", "Звёзды" };
-	private const string[] HINTS = { "", "Темно, держите ровно", "Держите телефон ровно", "Не трогайте телефон", "Минута на неподвижной опоре" };
+	/* long shots speak the same way everywhere: what to expect when the mode is chosen, what to do while it lasts */
+	private const string[] ABOUT = { "", "", "Ночь: 2–3 с, держите ровно", "Штатив: 3–4 с на опоре", "Звёзды: около минуты на опоре" };
+	private const string[] HINTS = { "", "Темно, держите ровно", "Держите ровно", "Не трогайте телефон", "Не трогайте телефон" };
+	/* the film ignores zoom until video.c narrows its window: see docs/ux-research.md */
+	private const bool VIDEO_ZOOM = false;
 
 	private Ppp.Camera? camera;
 	private Settings settings = new Settings ();
 	private Viewfinder view;
 	private Gtk.AspectFrame frame;
 	private Gtk.Box page;
-	private Gtk.CenterBox tools;
+	private Gtk.Box tools;
 	private Gtk.Box modes;
 	private Gtk.ToggleButton[] mode_buttons = {};
-	private Gtk.ToggleButton[] zoom_buttons = {};
+	private Dial zoom;
+	private Dial bright;
+	private Gtk.Button ev_button;
+	private Gtk.Box held;
+	private Turn[] turns = {};
+	private int sideways;
+	private uint sideways_soon;
+	private string long_text = "";
+	private bool exposing;
+	private int64 exposed_from;
+	private uint hint_gone;
+	private bool key_down;
+	private int forced = -1;
 	private Gtk.CenterBox controls;
 	private Gtk.Stack stack;
 	private Adw.StatusPage problem;
@@ -46,9 +67,6 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private uint slow_awake;
 	private bool front;
 	private Gtk.Button flip;
-	private Gtk.Box zooms;
-	private Gtk.Box levels;
-	private Gtk.ToggleButton[] level_buttons = {};
 	private uint seen;
 	private uint tick;
 	private uint count_source;
@@ -88,45 +106,57 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private void build () {
 		view = new Viewfinder (settings);
 		view.swiped.connect ((d) => select_mode ((mode + d).clamp (0, MODES.length - 1)));
-		view.zoomed.connect (show_zoom);
+		view.zoomed.connect ((z, by_pinch) => {
+			zoom.value = z;
+			if (by_pinch)
+				zoom.reveal ();
+		});
+		view.tapped_twice.connect (() => {
+			if (!zoom.visible)
+				return;
+			buzz ();
+			zoom.go (view.get_zoom () < 1.5 ? 2 : 1);
+		});
+		view.notify["ev"].connect (show_ev);
+		view.notify["locked"].connect (() => {
+			held.visible = view.locked;
+			if (view.locked)
+				buzz ();
+		});
 		view.broken.connect ((text) => {
 			stop ();
 			fail (text);
 		});
 
-		details = new Gtk.Label ("") { halign = CENTER, valign = START, margin_top = 10 };
+		/* notes at the top of the picture: none of them takes a touch */
+		details = new Gtk.Label ("") { halign = CENTER };
 		details.add_css_class ("details");
 		settings.bind_property ("details", details, "visible", SYNC_CREATE);
-		hint = new Gtk.Label ("") { halign = CENTER, valign = CENTER, visible = false };
+		held = new Gtk.Box (HORIZONTAL, 6) { halign = CENTER, visible = false };
+		held.add_css_class ("held");
+		held.append (new Gtk.Image.from_icon_name ("changes-prevent-symbolic"));
+		held.append (new Gtk.Label ("Фокус и экспозиция"));
+		hint = new Gtk.Label ("") { halign = CENTER, visible = false };
 		hint.add_css_class ("hint");
-		zooms = new Gtk.Box (HORIZONTAL, 4) { halign = CENTER, valign = END, margin_bottom = 12 };
-		zooms.add_css_class ("zooms");
-		foreach (var z in new int[] { 1, 2, 4 }) {
-			var b = new Gtk.ToggleButton.with_label (z.to_string ()) { valign = CENTER, tooltip_text = "Зум %d×".printf (z) };
-			b.clicked.connect (() => view.set_zoom (z));
-			zoom_buttons += b;
-			zooms.append (b);
-		}
-		levels = new Gtk.Box (HORIZONTAL, 4) { halign = CENTER, valign = END, margin_bottom = 12, visible = false };
-		levels.add_css_class ("zooms");
-		levels.add_css_class ("levels");
-		string[] names = { "Без стаб.", "Стандарт", "Максимум" };
-		for (int i = 0; i < names.length; i++) {
-			var n = i;
-			var b = new Gtk.ToggleButton.with_label (names[i]) { valign = CENTER, tooltip_text = "Стабилизация" };
-			b.clicked.connect (() => {
-				settings.steadiness = n;
-				show_levels ();
-			});
-			level_buttons += b;
-			levels.append (b);
-		}
-		show_levels ();
+		var notes = new Gtk.Box (VERTICAL, 6) { halign = CENTER, valign = START, margin_top = 10, can_target = false };
+		notes.append (details);
+		notes.append (held);
+		notes.append (hint);
+
+		zoom = new Dial (1, 8, true, { 1, 2, 4, 8 }, 3, (z) => {
+			return (Math.fabs (z - Math.round (z)) < 0.05 ? "%.0f×".printf (z) : "%.1f×".printf (z)).replace (".", ",");
+		});
+		zoom.moved.connect ((z) => view.set_zoom (z));
+		zoom.click.connect (buzz);
+		bright = new Dial (-2, 2, false, { -2, -1, 0, 1, 2 }, 0, stops_text);
+		bright.moved.connect ((e) => view.set_stops (e));
+		bright.click.connect (buzz);
+		bright.notify["open"].connect (show_dials);
+
 		var layers = new Gtk.Overlay () { child = view };
-		layers.add_overlay (levels);
-		layers.add_overlay (details);
-		layers.add_overlay (hint);
-		layers.add_overlay (zooms);
+		layers.add_overlay (notes);
+		layers.add_overlay (zoom);
+		layers.add_overlay (bright);
 		frame = new Gtk.AspectFrame (0.5f, 0.5f, 3f / 4f, false) { child = layers };
 
 		problem = new Adw.StatusPage () { icon_name = "camera-disabled-symbolic", title = "Камера недоступна" };
@@ -139,19 +169,44 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		stack.add_named (frame, "view");
 		stack.add_named (problem, "problem");
 
-		torch = new Gtk.ToggleButton () { icon_name = "ppp-flash-symbolic", tooltip_text = "Подсветка" };
+		/* what is changed between shots, one tap away; the rest lives in the settings */
+		torch = new Gtk.ToggleButton () { tooltip_text = "Подсветка" };
+		glyph (torch, "ppp-flash-symbolic");
 		torch.toggled.connect (() => light (torch.active));
-		var menu = new Gtk.Button.from_icon_name ("emblem-system-symbolic") { tooltip_text = "Настройки" };
-		menu.clicked.connect (open_settings);
 		timer = new Gtk.Button () { tooltip_text = "Таймер" };
-		tools = new Gtk.CenterBox () { start_widget = torch, center_widget = timer, end_widget = menu };
+		timer.clicked.connect (() => settings.timer = (settings.timer + 1) % 3);
+		settings.notify["timer"].connect (show_timer);
+		show_timer ();
+		ev_button = new Gtk.Button () { tooltip_text = "Яркость" };
+		ev_button.clicked.connect (() => {
+			if (!bright.open) {
+				bright.reveal ();
+				return;
+			}
+			/* a second tap: back to the camera's own choice */
+			view.set_stops (0);
+			bright.close ();
+		});
+		show_ev ();
+		var grid = new Gtk.ToggleButton () { tooltip_text = "Сетка" };
+		glyph (grid, "view-grid-symbolic");
+		settings.bind_property ("grid", grid, "active", BIDIRECTIONAL | SYNC_CREATE);
+		var menu = new Gtk.Button () { tooltip_text = "Настройки" };
+		glyph (menu, "emblem-system-symbolic");
+		menu.clicked.connect (open_settings);
+		tools = new Gtk.Box (HORIZONTAL, 0) { homogeneous = true };
 		tools.add_css_class ("tools");
+		foreach (var b in new Gtk.Button[] { torch, timer, ev_button, grid, menu }) {
+			b.halign = b.valign = CENTER;
+			tools.append (b);
+		}
 
-		modes = new Gtk.Box (HORIZONTAL, 4) { halign = CENTER, valign = CENTER };
+		modes = new Gtk.Box (HORIZONTAL, 0) { halign = CENTER, valign = CENTER };
 		modes.add_css_class ("modes");
 		for (int i = 0; i < MODES.length; i++) {
 			var n = i;
 			var b = new Gtk.ToggleButton.with_label (MODES[i]);
+			b.child.valign = CENTER;
 			b.clicked.connect (() => select_mode (n));
 			mode_buttons += b;
 			modes.append (b);
@@ -167,7 +222,9 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		shutter_box.add_overlay (shutter_ring);
 
 		thumb = new Adw.Avatar (54, null, false) { icon_name = "image-x-generic-symbolic" };
-		last = new Gtk.Button () { child = thumb, halign = CENTER, valign = CENTER, sensitive = false, tooltip_text = "Открыть последний снимок" };
+		var thumb_turn = new Turn (thumb);
+		turns += thumb_turn;
+		last = new Gtk.Button () { child = thumb_turn, halign = CENTER, valign = CENTER, sensitive = false, tooltip_text = "Открыть последний снимок" };
 		last.add_css_class ("thumb");
 		last.clicked.connect (() => {
 			if (last_path != null)
@@ -178,10 +235,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		var last_box = new Gtk.Overlay () { child = last, halign = CENTER, valign = CENTER, width_request = 64, height_request = 64 };
 		last_box.add_overlay (busy);
 
-		timer.clicked.connect (() => settings.timer = (settings.timer + 1) % 3);
-		settings.notify["timer"].connect (show_timer);
-		show_timer ();
-		flip = new Gtk.Button.from_icon_name ("camera-switch-symbolic") { halign = CENTER, valign = CENTER, width_request = 54, height_request = 54, tooltip_text = "Другая камера" };
+		flip = new Gtk.Button () { halign = CENTER, valign = CENTER, width_request = 54, height_request = 54, tooltip_text = "Другая камера" };
+		glyph (flip, "camera-switch-symbolic");
 		flip.add_css_class ("round");
 		flip.clicked.connect (() => {
 			front = !front;
@@ -201,7 +256,49 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		toasts = new Adw.ToastOverlay () { child = page };
 		content = toasts;
 		mode_buttons[mode].active = true;
-		show_zoom (1);
+		place_dials ();
+
+		/* volume keys: see grab_keys */
+		var keys = new Gtk.EventControllerKey () { propagation_phase = CAPTURE };
+		keys.key_pressed.connect ((val) => {
+			var volume = val == Gdk.Key.AudioRaiseVolume || val == Gdk.Key.AudioLowerVolume;
+			if (!settings.volume_keys || !(volume || val == Gdk.Key.PowerOff))
+				return false;
+			if (!key_down && volume)
+				press ();
+			if (!key_down && !volume)
+				blank.begin ();
+			key_down = true; /* a held key repeats: one shot a press */
+			return true;
+		});
+		keys.key_released.connect (() => {
+			key_down = false;
+		});
+		((Gtk.Widget) this).add_controller (keys);
+		notify["is-active"].connect (grab_keys);
+		settings.notify["volume-keys"].connect (grab_keys);
+	}
+
+	/* an icon or a few letters on a button, turned upright with the phone */
+	private void glyph (Gtk.Button b, string? icon, string? text = null) {
+		var t = b.child as Turn;
+		var letters = t != null ? t.child as Gtk.Label : null;
+		if (icon == null && letters != null) {
+			letters.label = text; /* brightness follows the finger: no new widget for every step */
+			return;
+		}
+		var w = icon != null ? (Gtk.Widget) new Gtk.Image.from_icon_name (icon) : new Gtk.Label (text);
+		if (t != null) {
+			t.child = w;
+			return;
+		}
+		t = new Turn (w) { angle = sideways };
+		turns += t;
+		b.child = t;
+	}
+
+	private static string stops_text (double e) {
+		return Math.fabs (e) < 0.05 ? "0" : "%+.1f".printf (e).replace (".", ",").replace ("-", "−").replace (",0", "");
 	}
 
 	private void add_actions () {
@@ -231,7 +328,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		a = new SimpleAction ("steadiness", VariantType.INT32);
 		a.activate.connect ((v) => {
 			settings.steadiness = v.get_int32 ().clamp (0, 2);
-			show_levels ();
+			steady ();
 		});
 		add_action (a);
 		a = new SimpleAction ("flip", null);
@@ -243,6 +340,41 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		add_action (new PropertyAction ("raw", settings, "raw"));
 		add_action (new PropertyAction ("details", settings, "details"));
 		add_action (new PropertyAction ("grid", settings, "grid"));
+		/* the same things a finger can do, for tools/act.sh */
+		add_action (new PropertyAction ("volume-keys", settings, "volume-keys"));
+		add_action (new PropertyAction ("timer", settings, "timer"));
+		add_action (new PropertyAction ("torch", torch, "active"));
+		a = new SimpleAction ("ev", VariantType.DOUBLE);
+		a.activate.connect ((v) => view.set_stops (v.get_double ()));
+		add_action (a);
+		/* 0 closes the rulers, 1 opens the zoom ruler, 2 the brightness ruler */
+		a = new SimpleAction ("ruler", VariantType.INT32);
+		a.activate.connect ((v) => {
+			zoom.close ();
+			bright.close ();
+			if (v.get_int32 () == 1)
+				zoom.reveal ();
+			if (v.get_int32 () == 2)
+				bright.reveal ();
+		});
+		add_action (a);
+		a = new SimpleAction ("lock-at", new VariantType ("(dd)"));
+		a.activate.connect ((v) => {
+			double x, y;
+			v.get ("(dd)", out x, out y);
+			view.hold_at (x * view.get_width (), y * view.get_height ());
+		});
+		add_action (a);
+		a = new SimpleAction ("unlock", null);
+		a.activate.connect (() => view.let_go ());
+		add_action (a);
+		/* letters and icons turned by so many degrees, as with the phone on its side and the screen not rotated; -1: follow the sensor again */
+		a = new SimpleAction ("turn", VariantType.INT32);
+		a.activate.connect ((v) => {
+			forced = v.get_int32 ();
+			upright ();
+		});
+		add_action (a);
 	}
 
 	private async void connect_services () {
@@ -254,6 +386,15 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		try {
 			sensor = yield Bus.get_proxy (BusType.SYSTEM, "net.hadess.SensorProxy", "/net/hadess/SensorProxy");
 			yield sensor.claim_accelerometer ();
+			sensor.g_properties_changed.connect (() => {
+				/* the shell may be about to rotate the screen itself: wait and see */
+				if (sideways_soon == 0)
+					sideways_soon = Timeout.add (600, () => {
+						sideways_soon = 0;
+						upright ();
+						return Source.REMOVE;
+					});
+			});
 		} catch (Error e) {
 			message ("no orientation sensor: %s", e.message);
 		}
@@ -262,6 +403,28 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private void buzz () {
 		if (feedback != null)
 			feedback.trigger_feedback.begin (application.application_id, "button-pressed", new HashTable<string, Variant> (str_hash, str_equal), -1);
+	}
+
+	/* The shell takes the volume keys before any app sees them (phoc gives subscribed keys to phosh
+	 * first). An app gets them only while it asks the compositor to hold back its shortcuts; then the
+	 * power key comes here as well, so it is passed on by hand. Off unless chosen in the settings. */
+	private void grab_keys () {
+		var top = get_surface () as Gdk.Toplevel;
+		if (top == null)
+			return;
+		if (settings.volume_keys && is_active)
+			top.inhibit_system_shortcuts (null);
+		else
+			top.restore_system_shortcuts ();
+	}
+
+	private async void blank () {
+		try {
+			ScreenSaver saver = yield Bus.get_proxy (BusType.SESSION, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver");
+			yield saver.set_active (true);
+		} catch (Error e) {
+			warning ("power key: %s", e.message);
+		}
 	}
 
 	/* ---- layout ---- */
@@ -282,6 +445,11 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		var across = landscape ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL;
 		page.orientation = along;
 		tools.orientation = modes.orientation = controls.orientation = across;
+		/* On its side the right thumb has the shutter, and the zoom on the edge of the picture right
+		 * beside it. Modes go to the far side: a swipe over the picture changes them as well. */
+		page.reorder_child_after (modes, landscape ? (Gtk.Widget) tools : stack);
+		place_dials ();
+		upright ();
 		if (landscape)
 			add_css_class ("landscape");
 		else
@@ -289,6 +457,35 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		var wide = mode == VIDEO ? 16f / 9f : 4f / 3f;
 		frame.ratio = landscape ? wide : 1 / wide;
 		turn ();
+	}
+
+	private void place_dials () {
+		foreach (var d in new Dial[] { zoom, bright }) {
+			d.vertical = landscape;
+			d.halign = landscape ? Gtk.Align.END : Gtk.Align.FILL;
+			d.valign = landscape ? Gtk.Align.FILL : Gtk.Align.END;
+			d.margin_bottom = d.margin_top = landscape ? 8 : 6;
+			d.margin_end = d.margin_start = landscape ? 6 : 8;
+		}
+		show_dials ();
+	}
+
+	/* one ruler at a time under the thumb */
+	private void show_dials () {
+		zoom.visible = (mode != VIDEO || VIDEO_ZOOM) && !bright.open;
+	}
+
+	/* The screen did not turn with the phone (rotation is locked): the layout stays, the icons and
+	 * numbers turn on the spot, as on other phones. */
+	private void upright () {
+		var o = sensor != null ? sensor.accelerometer_orientation : "normal";
+		var a = forced >= 0 ? forced : landscape ? 0 : o == "left-up" ? -90 : o == "right-up" ? 90 : o == "bottom-up" ? 180 : 0;
+		if (a == sideways)
+			return;
+		sideways = a;
+		foreach (var t in turns)
+			t.angle = a;
+		zoom.turned = bright.turned = view.turned = a;
 	}
 
 	private void turn () {
@@ -310,8 +507,10 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		if (camera != null && camera.get_recorded () >= 0)
 			m = mode;
 		var pipeline = (m == VIDEO) != (mode == VIDEO);
-		if (m != mode)
+		if (m != mode) {
 			buzz ();
+			say (ABOUT[m], 3);
+		}
 		mode = m;
 		for (int i = 0; i < mode_buttons.length; i++)
 			mode_buttons[i].active = i == m;
@@ -326,33 +525,45 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 			start ();
 	}
 
-	private void show_zoom (double z) {
-		var active = z < 1.95 ? 0 : z < 3.95 ? 1 : 2;
-		int[] steps = { 1, 2, 4 };
-		for (int i = 0; i < 3; i++) {
-			zoom_buttons[i].active = i == active;
-			var whole = Math.fabs (z - Math.round (z)) < 0.05;
-			zoom_buttons[i].label = i != active ? steps[i].to_string () : whole ? "%.0f×".printf (z) : "%.1f×".printf (z);
-		}
-	}
-
-	private void show_levels () {
-		for (int i = 0; i < level_buttons.length; i++)
-			level_buttons[i].active = i == settings.steadiness;
-		if (camera != null)
+	/* not while a film is being written: it is applied when the film ends */
+	private void steady () {
+		if (camera != null && camera.get_recorded () < 0)
 			camera.set_steadiness (settings.steadiness);
 	}
 
 	private void show_timer () {
 		int s = settings.seconds ();
-		if (s == 0)
-			timer.icon_name = "ppp-timer-symbolic";
-		else
-			timer.label = "%d с".printf (s);
+		glyph (timer, s == 0 ? "ppp-timer-symbolic" : null, "%d с".printf (s));
 		if (s > 0)
 			timer.add_css_class ("on");
 		else
 			timer.remove_css_class ("on");
+	}
+
+	private void show_ev () {
+		var e = view.ev;
+		bright.value = e;
+		glyph (ev_button, e == 0 ? "display-brightness-symbolic" : null, stops_text (e));
+		if (e != 0)
+			ev_button.add_css_class ("on");
+		else
+			ev_button.remove_css_class ("on");
+	}
+
+	/* a note at the top of the picture; with seconds it goes away by itself */
+	private void say (string text, int seconds = 0) {
+		if (hint_gone != 0)
+			Source.remove (hint_gone);
+		hint_gone = 0;
+		if (hint.label != text)
+			hint.label = text;
+		hint.visible = text != "";
+		if (seconds > 0 && text != "")
+			hint_gone = Timeout.add_seconds (seconds, () => {
+				hint_gone = 0;
+				hint.visible = false;
+				return Source.REMOVE;
+			});
 	}
 
 	private void open_settings () {
@@ -360,14 +571,24 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		group.add (switch_row ("Сетка", "Правило третей", "grid"));
 		group.add (switch_row ("Параметры съёмки", "Выдержка, ISO и фокус на экране", "details"));
 		group.add (switch_row ("Сохранять RAW", "Исходная серия рядом со снимком, 100–200 МБ", "raw"));
+		group.add (switch_row ("Снимать кнопками громкости", "Пока камера открыта, они не меняют громкость", "volume-keys"));
+		/* chosen once, not between shots: it used to lie over the picture */
+		var video_group = new Adw.PreferencesGroup ();
+		var level = new Adw.ComboRow () { title = "Стабилизация видео", subtitle = "Чем сильнее, тем уже кадр", model = new Gtk.StringList ({ "Выключена", "Стандартная", "Максимальная" }), selected = settings.steadiness };
+		level.notify["selected"].connect (() => {
+			settings.steadiness = (int) level.selected;
+			steady ();
+		});
+		video_group.add (level);
 		var sensor_group = new Adw.PreferencesGroup ();
 		var dark = new Adw.ButtonRow () { title = "Калибровка матрицы" };
 		dark.activated.connect (() => calibrate.begin ());
 		sensor_group.add (dark);
 		var p = new Adw.PreferencesPage ();
 		p.add (group);
+		p.add (video_group);
 		p.add (sensor_group);
-		var d = new Adw.PreferencesDialog () { title = "Настройки", content_height = 420 };
+		var d = new Adw.PreferencesDialog () { title = "Настройки", content_height = 560 };
 		d.add (p);
 		d.present (this);
 	}
@@ -380,7 +601,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		ask.set_response_appearance ("go", SUGGESTED);
 		if ((yield ask.choose (this, null)) != "go" || camera == null || mode == VIDEO)
 			return;
-		hint.label = "Калибровка";
+		long_text = "Калибровка: не открывайте объектив";
 		camera.calibrate ((text, error, seconds, used) => toasts.add_toast (new Adw.Toast (error ?? text)));
 	}
 
@@ -402,8 +623,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 			return;
 		}
 		view.attach (camera);
-		zooms.visible = mode != VIDEO;
-		levels.visible = mode == VIDEO;
+		show_dials ();
 		camera.set_steadiness (settings.steadiness);
 		if (mode == VIDEO)
 			shutter.add_css_class ("video");
@@ -435,11 +655,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		seen = s;
 		view.frame ();
 		var p = camera.get_progress ();
-		if (p >= 0 || !shutter.sensitive) {
-			hint.visible = p >= 0 && hint.label != "";
-			shutter.sensitive = p < 0;
-			shutter_ring.queue_draw ();
-		}
+		if (p >= 0 || exposing)
+			long_shot (p);
 		if (s % 8 > 1)
 			return;
 		var rec = camera.get_recorded ();
@@ -458,9 +675,36 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		}
 	}
 
+	/* While a long shot is exposed: what to do and for how long, the ring on the shutter, a buzz at the end. */
+	private void long_shot (double p) {
+		var now = get_monotonic_time ();
+		shutter_ring.queue_draw ();
+		if (p < 0) {
+			exposing = false;
+			shutter.sensitive = true;
+			say ("");
+			buzz ();
+			return;
+		}
+		if (!exposing)
+			exposed_from = now;
+		exposing = true;
+		shutter.sensitive = false;
+		/* the engine tells the share that is done; the rest follows from the pace so far */
+		var t = (now - exposed_from) / 1e6;
+		var left = p > 0.1 && t > 0.7 ? (int) Math.ceil (t * (1 - p) / p) : 0;
+		var rest = left >= 60 ? " · ещё %d:%02d".printf (left / 60, left % 60) : left > 0 ? " · ещё %d с".printf (left) : "";
+		if (long_text != "")
+			say (long_text + rest);
+	}
+
 	private void stop () {
 		cancel_countdown ();
 		torch.active = false;
+		zoom.close ();
+		bright.close ();
+		exposing = false;
+		say ("");
 		if (camera == null)
 			return;
 		if (camera.get_recorded () >= 0)
@@ -468,7 +712,6 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		view.release ();
 		camera = null;
 		busy.visible = false;
-		hint.visible = false;
 	}
 
 	private void fail (string text) {
@@ -534,7 +777,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		var path = Path.build_filename (dir, "IMG_" + now.format ("%Y%m%d_%H%M%S") + "_%03d.jpg".printf (now.get_microsecond () / 1000));
 		if (mode == PHOTO)
 			view.blink ();
-		hint.label = HINTS[mode];
+		long_text = HINTS[mode];
 		/* a minute without a touch would dim the screen, and that closes the camera */
 		var slow = mode != PHOTO;
 		if (slow && slow_shots++ == 0)
@@ -557,7 +800,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 			if (awake != 0)
 				application.uninhibit (awake);
 			awake = 0;
-			modes.sensitive = flip.sensitive = levels.sensitive = true;
+			modes.sensitive = flip.sensitive = true;
+			steady ();
 			camera.stop_recording ((p, error, seconds, frames) => {
 				if (error != null)
 					toasts.add_toast (new Adw.Toast (error));
@@ -578,7 +822,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		buzz ();
 		awake = application.inhibit (this, Gtk.ApplicationInhibitFlags.IDLE, "Идёт запись видео");
 		shutter.add_css_class ("recording");
-		modes.sensitive = flip.sensitive = levels.sensitive = false;
+		modes.sensitive = flip.sensitive = false;
 	}
 
 	private void video_done (string path) {
