@@ -8,6 +8,7 @@ typedef struct {
 	double gain;            /* analogue gain of every frame */
 	double wb_r, wb_b;      /* 0: estimate from the reference frame */
 	double ev;              /* brightness, stops */
+	int superres;           /* 2: develop the middle half of the frame on a grid twice as fine */
 } PppShot;
 
 typedef struct {

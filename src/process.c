@@ -147,12 +147,12 @@ static void box_small(const float *restrict in, float *restrict out, int w, int 
 	}
 }
 /* smooth I by itself; result in o. t: 4 planes of scratch */
-static void self_guide(const float *restrict I, float *restrict o, int w, int h, float eps, float *restrict t)
+static void self_guide(const float *restrict I, float *restrict o, int w, int h, int r, float eps, float *restrict t)
 {
 	size_t n = (size_t) w * h; float *restrict m = t, *restrict v = t + n, *restrict q = t + 2 * n, *restrict s = t + 3 * n;
-	box_small(I, m, w, h, 2, s); for (size_t i = 0; i < n; i++) q[i] = I[i] * I[i]; box_small(q, v, w, h, 2, s);
+	box_small(I, m, w, h, r, s); for (size_t i = 0; i < n; i++) q[i] = I[i] * I[i]; box_small(q, v, w, h, r, s);
 	for (size_t i = 0; i < n; i++) { float x = v[i] - m[i] * m[i]; x = x > 0 ? x : 0; float a = x / (x + eps); q[i] = a; m[i] = m[i] * (1 - a); }
-	box_small(q, v, w, h, 2, s); box_small(m, q, w, h, 2, s);
+	box_small(q, v, w, h, r, s); box_small(m, q, w, h, r, s);
 	for (size_t i = 0; i < n; i++) o[i] = v[i] * I[i] + q[i];
 }
 /* guided filter coefficients: out = a*I + b */
@@ -234,7 +234,7 @@ typedef struct {
 	float (*trust)[BY][BX]; float shake[MAXN], drop[MAXN], sharp[MAXN];
 	float wb[3], m[9]; Rows *rows;
 	uint16_t *mrg[3];
-	float norm, noise, ev; float *ab[4]; int lw, lh;
+	float norm, noise, ev; int fine; float *ab[4]; int lw, lh;
 	uint8_t *rgb;
 } Job;
 
@@ -460,6 +460,53 @@ static void merge_tile(int s, void *p)
 	free(num); free(den); free(G);
 }
 
+/* Super-resolution: the middle half of the frame on a grid twice as fine. Its pixels fall
+ * into four interleaved copies of the sensor grid, a quarter pixel off in x and y; for each
+ * copy the gathering is the same as above. The shake of the hand supplies the samples in between. */
+#define RX0 ((W / 4 + 8) / 16 * 16)
+#define RY0 ((H / 4 + 8) / 16 * 16)
+#define SBX (W / 2 / BLK)        /* blocks of the sensor that are covered */
+#define SBY ((H / 2 + BLK - 1) / BLK)
+#define SW 16                    /* tile: blocks across */
+#define SNX ((SBX + SW) / SW)
+static void merge_fine(int s, void *p)
+{
+	Job *j = p; const int rb = s / SNX, by = RY0 / BLK + rb, bx = RX0 / BLK + s % SNX * SW, y0 = by * BLK, X0 = bx * BLK; enum { TP = SW * BLK, CAPX = TP + 96, CAPY = BLK + 32 };
+	float *num = calloc((size_t) 4 * BLK * TP * 3, 4), (*den)[4][12] = calloc(SW, sizeof *den), *G = malloc(CAPX * CAPY * 4 * 2 + CAPX * (CAPY + 4) * 4), *D = G + CAPX * CAPY, *tmp = D + CAPX * CAPY;
+	for (int i = 0; i < j->n; i++) {
+		if (i != j->ref && j->drop[i] < .15f) continue;
+		float U[SW], V[SW]; int ul = 1 << 30, uh = -ul, vl = ul, vh = -ul;
+		for (int a = 0; a < SW; a++) { flow_at(j, i, (bx + a) * 8 + 4, by * 8 + 4, &U[a], &V[a]); U[a] *= 2; V[a] *= 2; if (j->trust[i][by][bx + a] <= 0) continue; int u = floorf(U[a]), v = floorf(V[a]); ul = MIN(ul, u - 1); uh = MAX(uh, u + 2); vl = MIN(vl, v - 1); vh = MAX(vh, v + 2); }
+		if (vl > vh) continue;
+		int a0 = y0 + vl - 1, a1 = MIN(y0 + BLK + vh + 1, a0 + CAPY), c0 = MAX((X0 + ul - 4) & ~1, 0), c1 = MIN(MIN(X0 + TP + uh + 4, W), c0 + CAPX); if (c1 - c0 < 8) continue;
+		complete(j->rows, j->raw[i], a0, a1, c0, c1, CAPX, G, D, tmp);
+		for (int a = 0; a < SW; a++) {
+			float t0 = j->trust[i][by][bx + a] * j->sharp[i]; if (t0 <= 0) continue;
+			for (int f = 0; f < 4; f++) {
+				float uu = U[a] + (f & 1 ? .25f : -.25f), vv = V[a] + (f & 2 ? .25f : -.25f); int iu = lrintf(uu), iv = lrintf(vv), x0 = X0 + a * BLK; if (y0 + iv - 1 < a0 || y0 + BLK + iv + 1 > a1 || x0 + iu - 3 < c0 || x0 + BLK + iu + 3 > c1) continue;
+				float fu = uu - iu, fv = vv - iv, wg[9], wd[9]; const float lerp = .03f; /* measured green rules; interpolated only fills holes */
+				for (int t = 0; t < 9; t++) { float dx = t % 3 - 1 - fu, dy = t / 3 - 1 - fv, r2 = dx * dx + dy * dy; wg[t] = t0 * (expf(-r2 / (2 * .30f * .30f)) + 1e-4f); wd[t] = t0 * expf(-r2 / (2 * .65f * .65f)); }
+				for (int yy = 0; yy < BLK; yy++) {
+					int sy = y0 + yy + iv; const float *g = G + (size_t) (sy - a0) * CAPX + iu - c0, *d = D + (size_t) (sy - a0) * CAPX + iu - c0; float *ng = num + (size_t) (f * BLK + yy) * 3 * TP - X0, *mid = ng + (sy & 1 ? 2 : 1) * TP, *out = ng + (sy & 1 ? 1 : 2) * TP;
+					v4 wv[9]; for (int t = 0; t < 9; t++) for (int k = 0; k < 4; k++) wv[t][k] = ((x0 + k + iu + t % 3 - 1 + sy + t / 3 - 1) & 1) ? wg[t] : wg[t] * lerp;
+					for (int x = x0; x < x0 + BLK; x += 4) {
+						const float *p = g + x, *q = d + x;
+						*(v4 *) (ng + x) += wv[0] * LD(p-PW-1) + wv[1] * LD(p-PW) + wv[2] * LD(p-PW+1) + wv[3] * LD(p-1) + wv[4] * LD(p) + wv[5] * LD(p+1) + wv[6] * LD(p+PW-1) + wv[7] * LD(p+PW) + wv[8] * LD(p+PW+1);
+						*(v4 *) (mid + x) += wd[3] * LD(q-1) + wd[4] * LD(q) + wd[5] * LD(q+1);
+						*(v4 *) (out + x) += wd[0] * LD(q-PW-1) + wd[1] * LD(q-PW) + wd[2] * LD(q-PW+1) + wd[6] * LD(q+PW-1) + wd[7] * LD(q+PW) + wd[8] * LD(q+PW+1);
+					}
+					if (yy < 2) for (int k = 0; k < 2; k++) { float *q = den[a][f] + (yy * 2 + k) * 3; for (int t = 0; t < 9; t++) { int sx = x0 + k + iu + t % 3 - 1, r = sy + t / 3 - 1; q[0] += ((sx + r) & 1) ? wg[t] : wg[t] * lerp; if ((sx & 1) == (r & 1)) q[r & 1 ? 2 : 1] += wd[t]; } }
+				}
+			}
+		}
+	}
+	for (int f = 0; f < 4; f++) for (int yy = 0; yy < BLK; yy++) {
+		int Y = 2 * (y0 - RY0 + yy) + (f >> 1); if (Y >= H) break; const float *ng = num + (size_t) (f * BLK + yy) * 3 * TP; size_t row = (size_t) Y * W;
+		for (int x = 0; x < TP; x++) { int X = 2 * (X0 - RX0 + x) + (f & 1); if (X >= W) break; const float *q = den[x / BLK][f] + ((yy & 1) * 2 + (x & 1)) * 3; float g = ng[x] / MAX(q[0], 1e-9f), r = g + ng[x + TP] / MAX(q[1], 1e-9f), l = g + ng[x + 2 * TP] / MAX(q[2], 1e-9f); j->mrg[0][row + X] = CLAMP(r + 512, 0.f, 65535.f); j->mrg[1][row + X] = CLAMP(g + 512, 0.f, 65535.f); j->mrg[2][row + X] = CLAMP(l + 512, 0.f, 65535.f); }
+	}
+	free(num); free(den); free(G);
+}
+
 /* ---- finish ---- */
 static inline void colour(const Job *j, size_t i, float *o)
 {
@@ -520,20 +567,21 @@ static void finish_strip(int s, void *p)
 	for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) { const float *q = S + (size_t) 2 * y * w + 2 * x; g[(size_t) y * hw + x] = .25f * (q[0] + q[1] + q[w] + q[w + 1]); }
 	for (int c = 0; c < 3; c += 2) {
 		for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) { const float *q = C[c] + (size_t) 2 * y * w + 2 * x; cc[(size_t) y * hw + x] = .25f * (q[0] + q[1] + q[w] + q[w + 1]); }
-		guide(g, cc, hw, hh, 3, eps, ca, cb);
+		guide(g, cc, hw, hh, 3, j->fine ? 12.f * eps : eps, ca, cb);
 		for (int y = 0; y < h; y++) { float fy = CLAMP((y - .5f) * .5f, 0.f, hh - 1.001f); int yi = fy; fy -= yi; const float *a = ca + (size_t) yi * hw, *b = cb + (size_t) yi * hw; float *o = C[c] + (size_t) y * w; const float *q = S + (size_t) y * w;
 			for (int x = 0; x < w; x++) { int xi = (x - 1) >> 1; float fx = (x & 1) ? .25f : .75f; if (x & 1) xi = x >> 1; xi = CLAMP(xi, 0, hw - 2); if (!x) fx = 0; float aa = (1-fy)*((1-fx)*a[xi]+fx*a[xi+1])+fy*((1-fx)*a[xi+hw]+fx*a[xi+hw+1]), bb = (1-fy)*((1-fx)*b[xi]+fx*b[xi+1])+fy*((1-fx)*b[xi+hw]+fx*b[xi+hw+1]); o[x] = aa * q[x] + bb; } }
 	}
 	free(g);
 	for (size_t i = 0; i < n; i++) C[1][i] = -(.2126f * C[0][i] + .0722f * C[2][i]) / .7152f; /* luma of the chroma part is zero */
 	MARK(2);
-	self_guide(S, A, w, h, 2.4f * j->noise * j->noise, B); /* scratch: B T X E */
+	self_guide(S, A, w, h, j->fine ? 3 : 2, (j->fine ? 5.f : 2.4f) * j->noise * j->noise, B); /* scratch: B T X E */
 	for (size_t i = 0; i < n; i++) { float v = MAX(A[i], .01f); X[i] = v * v; }
 	MARK(3);
 	/* sharpen: three damped Richardson-Lucy steps, only where the signal beats the noise */
 	static const float k1[4] = { .3196f, .2320f, .0888f, .0194f } /* sigma 1.25 */, k3[4] = { .1752f, .1657f, .1403f, .1064f } /* wide */;
+	static const float kf[4] = { .2161f, .1907f, .1311f, .0702f } /* sigma 2 */; const float *ks = j->fine ? kf : k1;
 	memcpy(E, X, n * 4);
-	for (int it = 0; it < 3; it++) { blur1(E, Q, w, h, k1, T); for (size_t i = 0; i < n; i++) Q[i] = X[i] / MAX(Q[i], 1e-5f); blur1(Q, Z, w, h, k1, T); for (size_t i = 0; i < n; i++) { float r = Z[i]; E[i] *= r * r; } } /* squared: over-relaxed, worth about twice the steps */
+	for (int it = 0; it < (j->fine ? 5 : 3); it++) { blur1(E, Q, w, h, ks, T); for (size_t i = 0; i < n; i++) Q[i] = X[i] / MAX(Q[i], 1e-5f); blur1(Q, Z, w, h, ks, T); for (size_t i = 0; i < n; i++) { float r = Z[i]; E[i] *= r * r; } } /* squared: over-relaxed, worth about twice the steps */
 	blur1(X, Q, w, h, k3, T); for (size_t i = 0; i < n; i++) { float d = X[i] - Q[i]; A[i] = d * d; } blur1(A, Z, w, h, k3, T);
 	float n2 = j->noise * j->noise;
 	for (int y = 2; y < h - 2; y++) for (int x = 2; x < w - 2; x++) { size_t i = (size_t) y * w + x; float v = n2 * MAX(Q[i], 1e-3f), m = CLAMP((Z[i] - 1.2f * v) / (5 * v), 0.f, 1.f); const float *q = X + i; float lo = q[0], hi = q[0]; if (m <= 0) { B[i] = q[0]; continue; }
@@ -575,7 +623,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 	/* tiles allocate the same scratch over and over: do not hand it back in between */
 	mallopt(M_MMAP_THRESHOLD, 16 << 20); mallopt(M_TRIM_THRESHOLD, 64 << 20);
 #endif
-	double t0 = now_ms(), t1, t2, t3; Job *j = calloc(1, sizeof *j); j->n = n; j->raw = frames; j->gain = shot->gain; j->ev = exp2f(shot->ev); j->rgb = rgb; j->trust = malloc(sizeof(float) * BX * BY * n);
+	double t0 = now_ms(), t1, t2, t3; Job *j = calloc(1, sizeof *j); j->n = n; j->raw = frames; j->gain = shot->gain; j->ev = exp2f(shot->ev); j->fine = shot->superres == 2; j->rgb = rgb; j->trust = malloc(sizeof(float) * BX * BY * n);
 	for (int i = 0; i <= 4096; i++) { float v = i / 4095.f; v = MIN(v * v, 1.f); g_srgb[i] = (v <= .0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - .055f) * 255 + .5f; }
 	par(n, prep, j);
 	double best = -1; for (int i = 0; i < n; i++) { double s = sharpness(&j->pyr[i]); j->sharp[i] = s; if (s > best) { best = s; j->ref = i; } }
@@ -586,7 +634,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 	par(n, align, j); par(n, trust, j); t1 = now_ms();
 	for (int c = 0; c < 3; c++) j->mrg[c] = malloc((size_t) W * H * 2);
 	j->rows = malloc(sizeof *j->rows); rows_init(j->rows, j->wb);
-	par(MNX * MNY, merge_tile, j); free(j->rows); t2 = now_ms();
+	if (j->fine) par(SNX * SBY, merge_fine, j); else par(MNX * MNY, merge_tile, j); free(j->rows); t2 = now_ms();
 	for (int i = 0; i < n; i++) for (int l = 0; l < 5; l++) free(j->pyr[i].l[l]);
 	analyse(j); par((PPP_OUT_H + FS - 1) / FS * FNX, finish_strip, j); t3 = now_ms();
 #ifdef PROF

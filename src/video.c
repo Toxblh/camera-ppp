@@ -44,13 +44,19 @@ static float curve(float x)
 	v = v > .8f ? .8f + .2f * (1 - expf((.8f - v) * 4)) : v; return CLAMP(v <= .0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - .055f, 0, 1);
 }
 
+/* film is a little more vivid than the photo, as people expect from a phone */
+static void film_color(PppCamera *c, float m[9], float g[3])
+{
+	float a[9]; static const float Y[3] = { .2126f, .7152f, .0722f }; const float s = 1.15f; c->m->eng->color(c->rg, c->bg, a, g);
+	for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++) { float l = Y[0] * a[k] + Y[1] * a[3 + k] + Y[2] * a[6 + k]; m[3 * i + k] = l + s * (a[3 * i + k] - l); }
+}
 /* ---- ISP parameters ---- */
 static void params(PppCamera *c, gboolean all)
 {
 	Video *v = c->v; if (c->pfd < 0) return;
 	for (;;) { struct v4l2_buffer b = { .type = META, .memory = V4L2_MEMORY_MMAP }; if (!v->pon || ioctl(c->pfd, VIDIOC_DQBUF, &b)) break; v->pbusy[b.index] = FALSE; }
 	int i = 0; while (i < NP && v->pbusy[i]) i++; if (i == NP) return;
-	struct rkisp1_params_cfg *p = v->par[i]; memset(p, 0, sizeof *p); float m[9], g[3]; c->m->eng->color(c->rg, c->bg, m, g);
+	struct rkisp1_params_cfg *p = v->par[i]; memset(p, 0, sizeof *p); float m[9], g[3]; film_color(c, m, g);
 	guint32 mods = RKISP1_CIF_ISP_MODULE_AWB_GAIN | RKISP1_CIF_ISP_MODULE_CTK;
 	p->others.awb_gain_config = (struct rkisp1_cif_isp_awb_gain_config) { .gain_red = MIN(lrintf(g[0] * 256), 1023), .gain_green_r = 256, .gain_green_b = 256, .gain_blue = MIN(lrintf(g[2] * 256), 1023) };
 	for (int k = 0; k < 9; k++) p->others.ctk_config.coeff[k / 3][k % 3] = (guint16) (lrintf(CLAMP(m[k], -7.9f, 7.9f) * 128)) & 0x7ff;
@@ -138,7 +144,7 @@ static void measure(PppCamera *c, const guint8 *y, int stride)
 	int a = 0, q = 255; while (q > 17 && (a += hist[q]) < n / 50) q--;
 	if (light) {
 		/* undo tone curve, matrix and gains: back to what the sensor saw */
-		float m[9], g[3], d, I[9]; c->m->eng->color(c->rg, c->bg, m, g); d = m[0]*(m[4]*m[8]-m[5]*m[7])-m[1]*(m[3]*m[8]-m[5]*m[6])+m[2]*(m[3]*m[7]-m[4]*m[6]);
+		float m[9], g[3], d, I[9]; film_color(c, m, g); d = m[0]*(m[4]*m[8]-m[5]*m[7])-m[1]*(m[3]*m[8]-m[5]*m[6])+m[2]*(m[3]*m[7]-m[4]*m[6]);
 		I[0]=(m[4]*m[8]-m[5]*m[7])/d; I[1]=(m[2]*m[7]-m[1]*m[8])/d; I[2]=(m[1]*m[5]-m[2]*m[4])/d; I[3]=(m[5]*m[6]-m[3]*m[8])/d; I[4]=(m[0]*m[8]-m[2]*m[6])/d; I[5]=(m[2]*m[3]-m[0]*m[5])/d; I[6]=(m[3]*m[7]-m[4]*m[6])/d; I[7]=(m[1]*m[6]-m[0]*m[7])/d; I[8]=(m[0]*m[4]-m[1]*m[3])/d;
 		for (int cy = 1; cy < 48; cy++) { guint8 ruv[2304]; int j = cy * h / 48 & ~1; memcpy(row, y + (size_t) j * stride, w); memcpy(ruv, uv + (size_t) (j / 2) * stride, w);
 			for (int cx = 1; cx < 64; cx++) { int i = cx * w / 64 & ~1; float Y = 0, U = 0, V = 0; for (int k = 0; k < 8; k += 2) { Y += row[i + k]; U += ruv[i + k]; V += ruv[i + k + 1]; } Y = (Y / 4 - 16) / 219; U = (U / 4 - 128) / 224; V = (V / 4 - 128) / 224;
@@ -321,7 +327,7 @@ double ppp_camera_get_recorded(PppCamera *c) { return c->v && c->v->pipe ? (g_ge
 
 /* ---- preview: the same window that is filmed ---- */
 static const char *VFS = "#version 300 es\nprecision highp float;in vec2 p;out vec4 o;uniform sampler2D ty,tuv;uniform mat3x2 map;" WARP_GLSL
-	"void main(){vec2 s=at(map*vec3(p.x,1.-p.y,1.));float y=(texture(ty,s).r*255.-16.)/219.;vec2 c=(texture(tuv,s).rg*255.-128.)/224.;o=vec4(y+1.5748*c.y,y-.1873*c.x-.4681*c.y,y+1.8556*c.x,1.);}";
+	"void main(){vec2 s=at(map*vec3(p.x,1.-p.y,1.));float y=(texture(ty,s).r*255.-16.)/219.;vec2 c=(texture(tuv,s).rg*255.-128.)/224.;float t=max(abs(c.x),abs(c.y))*2.;c*=1.12+.45*(1.-t)*smoothstep(0.,.08,t);o=vec4(y+1.5748*c.y,y-.1873*c.x-.4681*c.y,y+1.8556*c.x,1.);}";
 static gboolean plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride, int off, guint *t, EGLImage *im)
 {
 	EGLint a[] = { EGL_WIDTH, w, EGL_HEIGHT, h, EGL_LINUX_DRM_FOURCC_EXT, fourcc, EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, off, EGL_DMA_BUF_PLANE0_PITCH_EXT, stride, EGL_NONE }; if (!(*im = eglCreateImageKHR(d, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, a))) return FALSE;

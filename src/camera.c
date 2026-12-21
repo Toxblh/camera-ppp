@@ -128,6 +128,9 @@ static void meter(PppCamera *c, Buf *b)
 	/* a red or blue thing must not clip either */
 	for (int k = 0; k < 2; k++) { int z = 255; a = 0; while (z > q && (a += other[k][z]) < n / 100) z--; q = MAX(q, z); }
 	float f = q >= 250 ? .45f : .66f * 239 / MAX(q - c->m->eng->black, 1.5f);
+	/* HDR+: when lamps or a window would clip, expose for them (up to 1.6 stops darker);
+	 * eight frames together still hold the shadows, tone mapping lifts them */
+	{ int z = 255; a = 0; while (z > q && (a += hist[z] + other[0][z] + other[1][z]) < n * 3 / 1000) z--; float top = z >= 250 ? .8f : .97f * 239 / MAX(z - c->m->eng->black, 1.5f), least = .22f * 239 / MAX(q - c->m->eng->black, 1.5f); f = MIN(f, MAX(top, least)); }
 	if (c->tapped && rn) { float m = MAX(roi / rn - c->m->eng->black, .5f), g = .36f * 239 / m; f = CLAMP(g, f * .4f, f * 2.5f); }
 	/* the total stays while brightness is right, but its split follows the hand */
 	if (f > .88f && f < 1.14f) f = 1;
@@ -234,7 +237,8 @@ static gboolean write_jpeg(const Shot *s, const guint8 *rgb)
 	g_autofree char *tmp = g_strconcat(s->path, ".part", NULL); FILE *f = fopen(tmp, "wb"); if (!f) return FALSE;
 	struct jpeg_compress_struct c; struct jpeg_error_mgr e; c.err = jpeg_std_error(&e); jpeg_create_compress(&c); jpeg_stdio_dest(&c, f);
 	const int PPP_OUT_W = s->m->eng->out_w, PPP_OUT_H = s->m->eng->out_h;
-	int w = (int) (PPP_OUT_W / s->zoom) & ~7, h = (int) (PPP_OUT_H / s->zoom) & ~7, x0 = (PPP_OUT_W - w) / 2, y0 = (PPP_OUT_H - h) / 2;
+	const double cut = s->zoom >= 1.95 ? s->zoom / 2 : s->zoom; /* the fine grid already covers the middle half */
+	int w = (int) (PPP_OUT_W / cut) & ~7, h = (int) (PPP_OUT_H / cut) & ~7, x0 = (PPP_OUT_W - w) / 2, y0 = (PPP_OUT_H - h) / 2;
 	c.image_width = w; c.image_height = h; c.input_components = 3; c.in_color_space = JCS_RGB; jpeg_set_defaults(&c); jpeg_set_quality(&c, 93, TRUE); c.comp_info[0].h_samp_factor = c.comp_info[0].v_samp_factor = 1; jpeg_start_compress(&c, TRUE);
 	GByteArray *x = exif(s); jpeg_write_marker(&c, JPEG_APP0 + 1, x->data, x->len); g_byte_array_unref(x);
 	while (c.next_scanline < c.image_height) { JSAMPROW r = (JSAMPROW) rgb + ((size_t) (y0 + c.next_scanline) * PPP_OUT_W + x0) * 3; jpeg_write_scanlines(&c, &r, 1); }
@@ -276,7 +280,7 @@ static void calibrate(Shot *s)
 }
 static void work(gpointer p, gpointer data)
 {
-	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain, s->rg, s->bg, s->ev }; PppReport r = { 0 };
+	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain, s->rg, s->bg, s->ev, s->zoom >= 1.95 ? 2 : 0 }; PppReport r = { 0 };
 	if (s->raw) { /* the burst itself, for tools/develop and the lab scripts */
 		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\n", s->us, s->gain, s->n); g_file_set_contents(m, t, -1, NULL);
 		for (int i = 0; i < s->n; i++) { g_autofree char *q = g_strdup_printf("%s/00-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[i], e->w, e->h, f); fclose(f); } }
@@ -309,7 +313,7 @@ static void quick(PppCamera *c, const Shot *s, const guint8 *raw, float white)
 }
 void ppp_camera_set_quick(PppCamera *c, PppQuick fn, gpointer data) { c->quick = fn; c->quick_data = data; }
 
-typedef struct { PppCamera *c; Shot *s; int id[BURST]; } Copy;
+typedef struct { PppCamera *c; Shot *s; int id[HOLD]; } Copy;
 static gpointer run(gpointer p)
 {
 	PppCamera *c = p; int misses = 0;
@@ -359,9 +363,10 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 	}
 	/* newest frames first, as long as exposure is the same and the lens was at rest */
 	Copy *k = g_new0(Copy, 1); k->c = c; k->s = s; const Buf *l = &c->b[c->held[c->nheld - 1]]; s->us = l->us; s->gain = l->gain; int keep = c->nfrozen ? 0 : c->nheld; /* the previous burst is still being copied: take the next frames */
-	while (keep > 0 && s->n < BURST) { int id = c->held[keep - 1]; const Buf *q = &c->b[id]; if (s->n && (q->us != l->us || q->gain != l->gain || ABS(q->focus - l->focus) > 2 || !q->steady)) break; k->id[s->n++] = id; keep--; }
+	const int want = s->zoom >= 1.95 ? HOLD : BURST; /* super-resolution lives on samples */
+	while (keep > 0 && s->n < want) { int id = c->held[keep - 1]; const Buf *q = &c->b[id]; if (s->n && (q->us != l->us || q->gain != l->gain || ABS(q->focus - l->focus) > 2 || !q->steady)) break; k->id[s->n++] = id; keep--; }
 	if (s->n < BURST - 2 || c->fstate == PPP_FOCUS_SEEKING) { /* the scene has just changed: let focus and exposure settle, then take new frames */
-		s->n = 0; s->target = BURST; c->want = s; c->wskip = 0; g_mutex_unlock(&c->lock); g_free(k); return;
+		s->n = 0; s->target = want; c->want = s; c->wskip = 0; g_mutex_unlock(&c->lock); g_free(k); return;
 	}
 	c->nheld = keep; c->nfrozen = s->n; g_mutex_unlock(&c->lock); g_thread_unref(g_thread_new("copy", copy_run, k));
 }
@@ -387,7 +392,7 @@ static const char *FSRC = "#version 300 es\nprecision highp float;in vec2 p;out 
 	"c=max(m*c*k,0.);float l=dot(c,vec3(.2126,.7152,.0722))+1e-4;float L=log2(l);c*=exp2(texture(tone,vec2((L+12.)/16.,.5)).r+.3*(L+1.))/l;"
 	"float x=max(c.r,max(c.g,c.b));if(x>.8)c=mix(c*(.8+.2*(1.-exp((.8-x)*5.)))/x,vec3(1.),clamp((x-1.)*.6,0.,1.));"
 	/* vibrance for the screen only: pale colours gain, vivid ones hardly */
-	"float y=dot(c,vec3(.2126,.7152,.0722)),t=(max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b)))/(max(c.r,max(c.g,c.b))+1e-3);c=max(mix(vec3(y),c,1.+.28*(1.-t)*smoothstep(0.,.25,t)+.06),0.);c=pow(c,vec3(1./2.2));"
+	"float y=dot(c,vec3(.2126,.7152,.0722)),t=(max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b)))/(max(c.r,max(c.g,c.b))+1e-3);c=max(mix(vec3(y),c,1.+.55*(1.-t)*smoothstep(0.,.2,t)+.12),0.);c=pow(c,vec3(1./2.2));"
 	/* running average against shimmering noise; whatever really changed is taken at once */
 	"vec3 old=texelFetch(before,ivec2(gl_FragCoord.xy),0).rgb,dif=abs(c-old);float take=max(fresh,smoothstep(.10,.28,max(dif.r,max(dif.g,dif.b))));o=vec4(mix(old,c,take),1.);}";
 guint ppp_program_gl(const char *vs, const char *fs, GError **error)
