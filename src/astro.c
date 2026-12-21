@@ -4,9 +4,11 @@
  * moves at most 15.04 arc seconds a second, 0.237 px/s. A star needs 4.2 s to trail over one pixel, but the IMX258 driver
  * stops at 65515 lines of 10.94 us, 0.717 s: the sensor, not the sky, limits a frame, and a frame trails by 0.17 px at
  * most. So: the longest exposure, frames back to back (1.39 a second), 84 frames a minute. Over four minutes the sky
- * moves up to 57 px, which is why it must be followed. Gain 4 in PppShot units: that is the full analogue gain of 16;
- * anything above is digital and only clips bright stars sooner. Read noise then weighs 3 to 4 electrons a frame against a
- * sky of 0.1 to 2, so every frame is read-noise limited and depth grows with the square root of the frame count.
+ * moves up to 57 px, which is why it must be followed. Gain 2 in PppShot units: by the measured noise
+ * (variance .172*g*s + .04 + .105*g*g in 8-bit units, so 5.8/g electrons a unit) the read noise is 5.0 electrons at gain
+ * .25, 2.2 at 1, 1.97 at 2 and 1.9 from 4 up, while the brightest star that still fits halves with every doubling: gain 2
+ * has all but 3 % of the depth and 740 electrons of room. Read noise of 2 electrons a frame stands against a sky of 0.1
+ * to 2, so every frame is read-noise limited and depth grows with the square root of the frame count.
  *
  * The method. Nothing is kept but running sums (13 bytes a pixel, 171 MB for 13 MP, however long the capture; about
  * 200 MB while finishing, besides the picture itself):
@@ -101,7 +103,7 @@ AstroPlan astro_plan(double seconds, double line_us, int max_lines)
 	/* past one pixel of trail there is nothing to gain from a longer frame; the driver ends far earlier */
 	double want = 1.0 / px_per_s * 1e6; p.exposure_us = MIN(want, max_lines * line_us);
 	p.frame_s = (p.exposure_us + 10 * line_us) * 1e-6;                   /* IMX258: frame length = exposure + 10 lines */
-	p.gain = 4;
+	p.gain = 2;
 	p.frames = MAX(1, (int) (seconds / p.frame_s)); p.trail_px = px_per_s * p.exposure_us * 1e-6; p.drift_px = px_per_s * p.frames * p.frame_s;
 	return p;
 }
@@ -498,8 +500,9 @@ int astro_add(Astro *a, uint16_t *raw, double exposure, double gain)
 Astro *astro_new(int w, int h, const AstroOptions *opt)
 {
 	Astro *a = calloc(1, sizeof *a); if (!a) return NULL; if (opt) a->o = *opt; a->w = w; a->h = h; a->hw = w / 2; a->hh = h / 2;
-	AstroOptions *o = &a->o; if (o->black <= 0) o->black = 64; if (o->focal_px <= 0) o->focal_px = 3250; if (o->threads <= 0) o->threads = 4; if (o->gradient == 0) o->gradient = .85f; if (o->gradient < 0) o->gradient = 0;
-	if (o->noise_a <= 0) { o->noise_a = .18f; o->noise_b = 4.8f; o->noise_c = .32f; }
+	AstroOptions *o = &a->o; if (o->black <= 0) o->black = 64.4f; if (o->focal_px <= 0) o->focal_px = 3250; if (o->threads <= 0) o->threads = 4; if (o->gradient == 0) o->gradient = .85f; if (o->gradient < 0) o->gradient = 0;
+	if (o->noise_a <= 0) { o->noise_a = .688f; o->noise_b = .64f; o->noise_c = 1.68f; }
+	if (!o->lens[0] && !o->lens[1] && !o->lens[2] && w == 4208 && h == 3120 && !(o->flags & ASTRO_NO_LENS)) for (int c = 0; c < 3; c++) o->lens[c] = CAL_LSC_DAY[c];   /* the rear camera under a daylight-like sky */
 	if (o->wb_r <= 0) o->wb_r = 1 / CAL_WHITE_DAY[0]; if (o->wb_b <= 0) o->wb_b = 1 / CAL_WHITE_DAY[1]; if (!o->matrix) o->matrix = CAL_DAY;
 	a->k1 = o->k1; a->mw = (w + CELL - 1) / CELL; a->mh = (h + CELL - 1) / CELL; a->gw = a->mw + 1; a->gh = a->mh + 1;
 	size_t n = (size_t) w * h, q = (size_t) a->hw * a->hh; const int plain = o->flags & ASTRO_PLAIN;
@@ -702,14 +705,17 @@ int astro_finish(Astro *a, uint8_t *rgb, float *linear)
 	if (f.have_sky) {
 		f.fs = malloc(N * sizeof(float)); f.fg = malloc(N * sizeof(float)); f.fb = calloc(N, 1); const float sdc = sqrtf(a->nb / (256.f * a->n));
 		for (int i = 0; i < N; i++) { int cx = i % mw, cy = i / mw, edge = 0; f.fs[i] = f.fg[i] = HOLE;
-			for (int y = MAX(cy - 3, 0); y <= MIN(cy + 3, mh - 1) && !edge; y++) for (int x = MAX(cx - 3, 0); x <= MIN(cx + 3, mw - 1); x++) if (a->ground[y * mw + x] != a->ground[i]) { edge = 1; break; }
-			if (!edge) continue; double s[2] = { 0 }; int c[2] = { 0 };
+			for (int y = MAX(cy - 3, 0); y <= MIN(cy + 3, mh - 1); y++) for (int x = MAX(cx - 3, 0); x <= MIN(cx + 3, mw - 1); x++) if (a->ground[y * mw + x] != a->ground[i]) edge = MAX(edge, abs(y - cy) <= 1 && abs(x - cx) <= 1 ? 2 : 1);
+			/* next to the other kind: always. Ground a little further in: only smooth cells (a band of sky that the growing front
+			 * left behind, a pocket between trees), never a textured wall, whose dark parts would pass for sky */
+			if (!edge || (edge == 1 && (!a->ground[i] || a->cellt[i]))) continue; double s[2] = { 0 }; int c[2] = { 0 };
 			for (int y = MAX(cy - 7, 0); y <= MIN(cy + 7, mh - 1); y++) for (int x = MAX(cx - 7, 0); x <= MIN(cx + 7, mw - 1); x++) { int k = y * mw + x, g = a->ground[k]; if (a->cellt[k]) continue;
 				/* cells well inside their kind only */
 				int inner = 1; for (int q = 0; q < 4 && inner; q++) { const int ox[4] = { -1, 1, 0, 0 }, oy[4] = { 0, 0, -1, 1 }; int xx = x + ox[q], yy = y + oy[q]; if (xx >= 0 && yy >= 0 && xx < mw && yy < mh && a->ground[yy * mw + xx] != g) inner = 0; }
 				if (inner) { s[g] += a->cellv[k]; c[g]++; } }
 			if (c[0] < 2 || c[1] < 2) continue; float ls = s[0] / c[0], lg = s[1] / c[1]; /* the mean around a pixel must tell them apart by six sigma: over 4x4 samples if it can, else over 8x8 */
 			if (fabsf(ls - lg) < 12 * sdc + .1f * fabsf(ls)) continue; f.fs[i] = ls; f.fg[i] = lg; f.fb[i] = fabsf(ls - lg) < 24 * sdc + .1f * fabsf(ls) ? 8 : 4;
+			if (edge == 1 && fabsf(a->cellv[i] - lg) < fabsf(a->cellv[i] - ls)) f.fs[i] = f.fg[i] = HOLE;
 		}
 	}
 	/* exposure: sky noise to a level that just does not show, the sky itself a little above black */

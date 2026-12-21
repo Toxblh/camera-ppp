@@ -9,11 +9,12 @@ extern "C" {
 typedef struct Astro Astro;
 
 typedef struct {
-	float black;              /* 10-bit black level; 0: 64 */
+	float black;              /* 10-bit black level; 0: 64.4 */
 	float focal_px;           /* focal length in pixels; 0: 3250 (3.64 mm over 1.12 um) */
 	float k1;                 /* radial distortion, x_d = x_u * (1 + k1 * r_u^2) in units of the focal length */
 	int fit_k1;               /* refine k1 from the star tracks once the sky has moved far enough (default on: pass -1 for off) */
-	const float *lens[3];     /* 17x17 gain tables for r, g, b (PppEngine.lens_table); NULL: none */
+	const float *lens[3];     /* 17x17 gain tables for r, g, b, kept by pointer; all NULL: the daylight tables of the rear
+	                             camera when the frame is 4208x3120, else none */
 	float wb_r, wb_b;         /* white balance gains; 0: daylight, which keeps the colours of stars true */
 	const float *matrix;      /* 3x3 camera to sRGB, row major; NULL: the daylight matrix of the rear camera */
 	const unsigned *defects;  /* sorted y*w+x from the dark calibration, may be NULL; not kept, copied */
@@ -24,7 +25,8 @@ typedef struct {
 	int threads;              /* 0: 4 */
 	int crop;                 /* border left out of the picture: astro_finish writes (w-2*crop) x (h-2*crop) */
 	float gradient;           /* how much of the sky glow gradient is taken out, 0..1; 0: .85; negative: none */
-	float noise_a, noise_b, noise_c; /* variance of a 10-bit sample: a*gain*signal + b + c*gain^2; 0: .18, 4.8, .32 */
+	float noise_a, noise_b, noise_c; /* variance of a 10-bit sample: a*gain*signal + b + c*gain^2; 0: .688, .64, 1.68
+	                                    (measured on the rear sensor: .172, .04, .105 in 8-bit units) */
 	int flags;
 } AstroOptions;
 enum {
@@ -33,6 +35,7 @@ enum {
 	ASTRO_NO_REJECT = 4,      /* keep satellites and planes (tests) */
 	ASTRO_NO_HOT = 8,         /* no search for hot pixels during the run (tests) */
 	ASTRO_ALL_SKY = 16,       /* no ground in the picture: skip the sky/ground separation */
+	ASTRO_NO_LENS = 32,       /* no lens shading correction even for the rear camera's frame size */
 };
 
 typedef struct {

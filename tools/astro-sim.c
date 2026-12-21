@@ -1,6 +1,6 @@
 /* A night sky with a known truth, fed frame by frame to the astro engine.
  *
- *   astro-sim OUT_PREFIX FRAMES [W H]      env: SEED, K1 (lens distortion, default -.04), GAIN (4), EXPOSURE (.717),
+ *   astro-sim OUT_PREFIX FRAMES [W H]      env: SEED, K1 (lens distortion, default -.04), GAIN (2), EXPOSURE (.717),
  *                                               RUNS (comma list of astro,plain,single,nearest,norej,nohot,nok1,list,allsky,nograd,
  *                                               dark: with a dark calibration made here first),
  *                                               POLE (1: the celestial pole near the picture centre), NOGROUND (1: sky all over),
@@ -14,7 +14,7 @@
  * widens to the corners, the sky turning about a pole 58 degrees off the axis, lens distortion and vignetting, sky glow
  * that brightens to the horizon and to one side, a hill line with trees, a lit house wall with a bar target, a lamp, dark
  * current with amplifier glow in a corner, hot pixels, phase pixels, a satellite, a blinking plane, and the noise model
- * var = 0.18*gain*signal + 4.8 + 0.32*gain^2 in 10-bit units. */
+ * var = 0.688*gain*signal + 0.64 + 1.68*gain^2 in 10-bit units (0.172, 0.04, 0.105 in 8-bit ones, measured). */
 #include "../src/astro.h"
 #include "../src/darkcal.h"
 #include <math.h>
@@ -27,8 +27,8 @@
 
 static int W = 4208, H = 3120;
 static const double F = 3250, OMEGA = 7.2921e-5; static double AXIS[3] = { .30, -.80, .52 };   /* POLE=1: the pole near the picture centre */
-static double K1 = -.04, GAIN = 4, EXPO = .717;
-#define BLACK 64
+static double K1 = -.04, GAIN = 2, EXPO = .717;
+#define BLACK 64.4f
 #define KS 15
 #define PH 8
 static float kern[3][PH * PH][KS * KS];
@@ -67,7 +67,7 @@ static void splat(float *img, double x, double y, const float rgb[3], int masked
 typedef struct { const float *e; uint16_t *raw; uint64_t seed; int y0, y1; } NoiseJob;
 static void *noise_rows(void *p)
 {
-	NoiseJob *j = p; uint64_t s = j->seed; const float K = .18f * GAIN, rn2 = (4.8f + .32f * GAIN * GAIN) / (K * K);
+	NoiseJob *j = p; uint64_t s = j->seed; const float K = .688f * GAIN, rn2 = (.64f + 1.68f * GAIN * GAIN) / (K * K);
 #define U() (s ^= s << 13, s ^= s >> 7, s ^= s << 17, (float) ((s >> 40) + 1) * (1.f / 16777217.f))
 	for (int y = j->y0; y < j->y1; y++) { float row = 0; /* no row noise in the model */
 		for (int x = 0; x < W; x += 2) { const float *e = j->e + (size_t) y * W + x; float u1 = U(), u2 = U(), r = sqrtf(-2 * logf(u1)), g0 = r * cosf(6.2831853f * u2), g1 = r * sinf(6.2831853f * u2);
@@ -111,7 +111,7 @@ int main(int argc, char **argv)
 	fprintf(truth, "house %d %d %d %d\nglow_e_per_s .6 horizon_gain 3\n", hx0, hy0, hx1, hy1);
 	float lamp_rgb[3] = { 2000 * EXPO * .9, 2000 * EXPO, 2000 * EXPO * .4 }; double lampx = .3 * W + .37, lampy = top[(int) (.3 * W)] + .05 * H + .21; splat(base, lampx, lampy, lamp_rgb, 0); fprintf(truth, "lamp %.2f %.2f\n", lampx, lampy);
 	int nhot = n / 5000; unsigned *hot = malloc(nhot * sizeof *hot), *list = malloc(nhot * sizeof *list); int nlist = 0; double *hotr = malloc(nhot * sizeof *hotr);
-	for (int i = 0; i < nhot; i++) { unsigned k = (unsigned) (rnd() * n); hotr[i] = rnd() * 2.6; double rate = 5 * pow(10, hotr[i]); base[k] += rate * EXPO; hot[i] = k; if (i & 1) list[nlist++] = k; fprintf(truth, "hot %u %u %.1f %d\n", k % W, k / W, rate * EXPO * .18 * GAIN, i & 1); }
+	for (int i = 0; i < nhot; i++) { unsigned k = (unsigned) (rnd() * n); hotr[i] = rnd() * 2.6; double rate = 5 * pow(10, hotr[i]); base[k] += rate * EXPO; hot[i] = k; if (i & 1) list[nlist++] = k; fprintf(truth, "hot %u %u %.1f %d\n", k % W, k / W, rate * EXPO * .688 * GAIN, i & 1); }
 	/* stars over a cap that covers the field and its drift */
 	double cap = 42 * M_PI / 180, frac = (1 - cos(cap)) / 2; nstars = (int) (5000 * pow(10, .5 * (9.5 - 6)) * frac); stars = malloc(nstars * sizeof *stars);
 	snprintf(name, sizeof name, "%s-stars.txt", out); FILE *sf = fopen(name, "w");
@@ -127,7 +127,7 @@ int main(int argc, char **argv)
 		for (int set = 0; set < 2; set++) { double t = set ? EXPO : .03; for (size_t k = 0; k < n; k++) { int x = k % W, y = k / W; de[k] = (.02 + 1.5 * exp(-hypot(W - x, H - y) / (.07 * W))) * t; } for (int i = 0; i < nhot; i++) de[hot[i]] += 5 * pow(10, hotr[i]) * t;
 			for (int f = 0; f < 8; f++) { NoiseJob nj = { de, draw, (rng_s ^ (0xD1B54A32D192ED03ull * (set * 8 + f + 1))) | 1, 0, H }; noise_rows(&nj); ppp_dark_add(dr, draw, set, t, GAIN); } }
 		int e = ppp_dark_end(dr, 20, &dark); free(de); free(draw); if (e) { fprintf(stderr, "dark calibration failed: %d\n", e); return 1; }
-		dlist = malloc((dark.npix + 1) * sizeof *dlist); ndlist = ppp_dark_select(&dark, EXPO, GAIN, 20, sqrt(4.8 + .32 * GAIN * GAIN) / sqrt(frames), 5, dlist, dark.npix);
+		dlist = malloc((dark.npix + 1) * sizeof *dlist); ndlist = ppp_dark_select(&dark, EXPO, GAIN, 20, sqrt(.64 + 1.68 * GAIN * GAIN) / sqrt(frames), 5, dlist, dark.npix);
 		printf("dark calibration: %d defects, %d of them matter here; read noise %.2f, dark rate %.3f, glow in the corner %.2f\n", dark.npix, ndlist, dark.read_noise[1], dark.dark_rate, dark.glow[dark.gw * dark.gh - 1]); }
 	enum { MAXR = 8 }; Astro *eng[MAXR]; char *rname[MAXR]; int nr = 0, single[MAXR] = { 0 }; char *rs = strdup(runs_s);
 	for (char *t = strtok(rs, ","); t && nr < MAXR; t = strtok(NULL, ",")) { AstroOptions o = { 0 }; o.lens[0] = lens[0]; o.lens[1] = lens[1]; o.lens[2] = lens[2]; o.phase_pixels = 1; o.threads = getenv("THREADS") ? atoi(getenv("THREADS")) : 4;
