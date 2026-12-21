@@ -2,6 +2,7 @@
 """Offline rear-camera regression tests. Run from the repository root.
 
 python tools/quality.py --wiener --check
+python tools/quality.py --display ../ppp-camera-lab/data --skip-synth --repeat 7 --check
 python tools/quality.py --real ../ppp-camera-lab/data --dark ../camera-ppp/build-mac/dark/dark-imx258 --repeat 7
 
 Synthetic options --rolling, --dim, --isoluma, --zoom and --frames vary
@@ -12,6 +13,12 @@ cover .04-.12, .12-.24 and .24-.40 cycles/pixel. Shadow is the spread
 of channel means on a neutral patch in DN. Below220 excludes bright RGB
 pixels. Highlights reports MAE in the white disc (zero if absent).
 
+Lab edge transfer compares directional contrast on the strongest 5% of
+synthetic edges with the clean render. In --display, --check enforces
+the original a*/b* noise and allows up to 10% higher L* noise. It also
+checks for new violet pixels in the socket crops and increased magnitude
+of the mean a*/b* vector below L*=15 in hand10. Only the original engine
+gets hand10 truncated to bytes, since it has no native 10-bit mode.
 The compact synthetic build changes dimensions only. Fix the reference to frame
 zero for comparisons, use normal reference selection for full-size timings.
 No images are written. The baseline is compiled from git, never checked out.
@@ -25,6 +32,7 @@ import cv2
 import numpy as np
 
 BASE = '1dd5025765f39258f449aea412b74d38b0b49cb3'
+FIRST = '0916cd9ac68d659ec938e4b5eb6b1935c286baed'
 PD = [(0, 9), (0, 25), (13, 2), (13, 18), (16, 1), (16, 17), (29, 10), (29, 26)]
 CFA = [(0, 0, 0), (0, 1, 1), (1, 0, 1), (1, 1, 2)]
 WB = (.59035, .70155)
@@ -107,12 +115,12 @@ static void compare_merge(Job *j) {
         hook = 'par(j->fine ? 4*((BY+1)/2) : BY, merge_tile, j);'
         assert hook in s
         s = s.replace(hook, 'if (alternate) compare_merge(j); else '+hook)
-    if rev:
+    if rev == BASE:
         strip = s[s.index('static void finish_strip'):s.index('static int develop(')]
         strip = strip[:strip.index('MARK(0);')] + 'memcpy(B,Y,n*4); memcpy(X,Y,n*4);\n' + strip[strip.index('/* tone */'):]
         s += strip.replace('finish_strip', 'clean_strip') + RENDER
     for hook, before in [('float rg = shot->wb_r', 'if (fixed_ref) j->ref=0; '),
-                         ('analyse(j); par(' if rev else 'if (analyse(j))', 'save_planes(j); ')]:
+                         ('analyse(j); par(' if rev == BASE else 'if (analyse(j))', 'save_planes(j); ')]:
         assert hook in s, hook
         s = s.replace(hook, before+hook, 1)
     s = s.replace('static int develop(', 'static int fixed_ref; static void save_planes(Job *);\nstatic int develop(')
@@ -251,6 +259,21 @@ def bands(a, b):
             for m in [(f>=lo)&(f<hi)]]
 
 
+def edge_transfer(rgb, truth):
+    """Gradient component along known edges. Random grain does not earn credit."""
+    def gradient(image):
+        lab = cv2.cvtColor(image.astype('f')/255,cv2.COLOR_RGB2LAB)
+        return np.stack([cv2.Sobel(lab,cv2.CV_32F,dx,1-dx)/8 for dx in (0,1)],axis=-1)
+    x,y = gradient(rgb),gradient(truth)
+    result = []
+    for c in [slice(0,1),slice(1,3)]:
+        p = (x[:,:,c]*y[:,:,c]).sum(axis=(2,3))
+        q = (y[:,:,c]**2).sum(axis=(2,3))
+        strong = q>np.percentile(q,95)
+        result.append(p[strong].sum()/q[strong].sum())
+    return result
+
+
 def evaluate(tag, linear, rgb, truth, display, motion):
     crop = np.s_[48:-48,48:-48]
     ghost = np.abs(linear[motion]-truth[motion]).mean()
@@ -262,8 +285,8 @@ def evaluate(tag, linear, rgb, truth, display, motion):
     clip = np.abs(linear[crop][highlights]-truth[crop][highlights]).mean() if highlights.any() else 0
     gd = bands(rgb[:,:,1].astype('f'),display[:,:,1].astype('f'))
     detail = bands(linear[crop][:,:,1], truth[crop][:,:,1])
-    print(f'{tag:18} linear %5.2f %.4f  display %5.2f %.4f  ghost %.3f DN  G bands %.3f %.3f %.3f display %.3f %.3f %.3f shadow %.3f below220 %.2f highlights %.2f' %
-          (*scores(linear[crop], truth[crop], 239), *scores(rgb,display,255), ghost, *detail, *gd, neutral, unclip, clip), flush=True)
+    print(f'{tag:18} linear %5.2f %.4f  display %5.2f %.4f  ghost %.3f DN  G bands %.3f %.3f %.3f display %.3f %.3f %.3f shadow %.3f below220 %.2f highlights %.2f Lab edge transfer L %.3f ab %.3f' %
+          (*scores(linear[crop], truth[crop], 239), *scores(rgb,display,255), ghost, *detail, *gd, neutral, unclip, clip, *edge_transfer(rgb,display)), flush=True)
 
 
 def wiener(frames, flow, gain):
@@ -306,6 +329,7 @@ def wiener(frames, flow, gain):
 def synth(root, args):
     shape = 800,1056
     old, new = build(root,'old',shape,BASE), build(root,'new',shape)
+    first = build(root,'first',shape,FIRST)
     lens = calibration(old,shape,WB)
     if args.check:
         scalar = build(root,'scalar',shape,scalar=True)
@@ -327,9 +351,10 @@ def synth(root, args):
             truth = cv2.remap(truth,x,y,cv2.INTER_CUBIC)
             motion = cv2.remap(motion.astype('u1'),x,y,cv2.INTER_NEAREST).astype(bool)
         display = np.empty((shape[0]-96,shape[1]-96,3),'u1')
-        for bits, lib, name in [(8,old,'base'), (8,new,'new'), (10,new,'new')]:
+        for bits, lib, name in [(8,old,'base'), (8,first,'first'), (8,new,'new'), (10,new,'new')]:
             scale = 1 << (bits-8)
-            raw = np.rint(frames*scale).clip(0,2**bits-1).astype('u1' if bits==8 else 'u2')
+            # The 8-bit archive was truncated after the sensor pedestal.
+            raw = np.rint(frames*scale + (64.4-4*15.7 if bits==10 else 0)).clip(0,2**bits-1).astype('u1' if bits==8 else 'u2')
             linear, rgb, _, _ = run(lib, raw,gain,WB,bad)
             if args.check and lib is new:
                 ref, disp, _, _ = run(scalar,raw,gain,WB,bad)
@@ -369,9 +394,103 @@ def average(raw, bad):
     return result/len(raw)-15.7
 
 
+def black_from_phase(frames):
+    """Fit phase vs ordinary green in flat patches. Both should coincide at black.
+    Group by a disjoint outer ring to avoid selecting on the measured noise.
+    """
+    sites = []
+    for y,x in PD:
+        yy,xx = np.mgrid[y+32:3100:32,x+32:4192:32]
+        sites.append(np.stack([frames[:,yy+dy,xx+dx] for dy,dx in
+                      [(0,0),(-1,-1),(-1,1),(1,-1),(1,1),
+                       (-2,-2),(-2,2),(2,-2),(2,2),(-2,0),(2,0),(0,-2),(0,2)]],
+                      axis=-1).reshape(-1,13))
+    raw = np.vstack(sites)
+    for shift in (0,2):
+        a = (raw>>shift).astype('f')
+        phase, green, outer = a[:,0], a[:,1:5].mean(axis=1), a[:,5:]
+        level = outer.mean(axis=1)
+        scale = 1<<shift
+        flat = ((outer.std(axis=1)*scale < 6) & (abs(phase-level)*scale < 120)
+                & (abs(green-level)*scale < 20))
+        bins = [0,66,68,71,75,79,85,94,110,135]
+        pairs = []
+        for lo,hi in zip(bins,bins[1:]):
+            k = flat & (level*scale>=lo) & (level*scale<hi)
+            if k.sum()>100:
+                pairs.append((green[k].mean(),phase[k].mean()))
+        if len(pairs)>2:
+            slope, intercept = np.polyfit(*zip(*pairs),1)
+            print(f'hand10 {10-shift}-bit phase slope {slope:.3f}, estimated black {intercept/(1-slope):.2f}')
+
+
+def display_metrics(name, rgb):
+    lab = cv2.cvtColor(rgb.astype('f')/255, cv2.COLOR_RGB2LAB)
+    hp = lab - cv2.GaussianBlur(lab,(0,0),8)
+    # Leave one block at the boundary. No selection by the candidate's
+    # brightness, noise or colour except the stated percentile.
+    h,w = np.array(lab.shape[:2])//90-2
+    blocks = hp[90:(h+1)*90,90:(w+1)*90].reshape(h,90,w,90,3)
+    noise = np.percentile(blocks.std(axis=(1,3)),15,axis=(0,1))
+    print('flat Lab',noise.round(3),end=' ')
+    tint = 0.
+    counts = []
+    if name == 'hand10':
+        shadow = lab[lab[:,:,0]<15].mean(axis=0,dtype='d')
+        tint = np.linalg.norm(shadow[1:])
+        print('mean Lab below L=15',shadow.round(3),end=' ')
+    if name == 's2':
+        for x,y,x1,y1 in [(1950,1250,2150,1330),(1950,850,2570,1180)]:
+            l,a,b = cv2.split(lab[y:y1,x:x1])
+            violet = np.minimum(a,-b)
+            edge = np.hypot(cv2.Sobel(l,cv2.CV_32F,1,0),cv2.Sobel(l,cv2.CV_32F,0,1))/8
+            counts.append((violet>10).sum())
+            print(f'ROI {x},{y} violet>10 {counts[-1]} peak {violet.max():.2f}'
+                  f' L gradient p99 {np.percentile(edge,99):.2f}', end=' ')
+    print(flush=True)
+    return noise, tint, np.array(counts)
+
+
+def display_test(root,args):
+    """Match develop.c's automatic reference and WB, no dark list."""
+    shape = (3120,4208)
+    libs = {k:build(root,k+'display',shape,rev)
+            for k,rev in [('base',BASE),('first',FIRST),('new',None)]}
+    for name,ids in [('s2',range(8)), ('moved',[4,5,6,7,8,9,12,13]), ('hand10',range(8,16))]:
+        if name=='hand10':
+            path = args.display/name
+            raw = np.memmap(path/'full.raw','<u2','r',shape=(20,*shape))[8:16]
+            metadata = (path/'full.txt').read_text().splitlines()[1:]
+            gains = {float(metadata[i].split('gain ')[1].split()[0]) for i in ids}
+            assert len(gains)==1
+            gain = gains.pop()
+            black_from_phase(raw)
+            old = (raw>>2).astype('u1')
+        else:
+            raw = np.stack([np.fromfile(args.display/name/f'00-{i:02d}.raw','u1').reshape(shape) for i in ids])
+            gain,old = 4,raw
+        times = {k:[] for k in libs}
+        for i in range(args.repeat):
+            for k in list(libs)[::1 if i%2==0 else -1]:
+                _,rgb,t,used = run(libs[k],old if k=='base' else raw,gain,(0,0),np.array([],'u4'),True)
+                times[k].append(t)
+                if not i:
+                    print(name,k,'used',used,end=' ')
+                    measured,tint,counts = display_metrics(name,rgb)
+                    if k=='base':
+                        target = measured * [1.10,1,1]
+                        tint_limit, count_limits = tint, counts
+                    elif k=='new' and args.check:
+                        assert np.all(measured <= target), (name, measured, target)
+                        assert tint <= tint_limit, (name, tint, tint_limit)
+                        assert np.all(counts <= count_limits), (name, counts, count_limits)
+        for k in times:
+            print(name,k,'median align/merge/finish/total ms',np.median(times[k],axis=0).round(2))
+
+
 def real(root,args):
     shape, wb = (3120,4208), (.82,.38)
-    libs = {k:build(root,k+'full',shape,rev) for k,rev in [('base',BASE),('new',None)]}
+    libs = {k:build(root,k+'full',shape,rev) for k,rev in [('base',BASE),('first',FIRST),('new',None)]}
     bad = np.fromfile(args.dark,'u4') if args.dark else np.array([],'u4')
     assert np.all(bad < np.prod(shape))
     lens = mosaic(calibration(libs['base'],shape,wb))
@@ -408,16 +527,21 @@ if __name__ == '__main__':
     parser.add_argument('--dim', action='store_true')
     parser.add_argument('--rolling', action='store_true')
     parser.add_argument('--wiener', action='store_true')
+    parser.add_argument('--display', type=Path, help='Lab noise, socket edges and hand10 shadows under DATA')
     parser.add_argument('--real', type=Path)
     parser.add_argument('--dark', type=Path)
     parser.add_argument('--repeat', type=int, default=3)
     parser.add_argument('--skip-synth', action='store_true')
     args = parser.parse_args()
-    if args.zoom and (args.wiener or args.real):
+    if args.repeat < 1:
+        parser.error('--repeat must be positive')
+    if args.zoom and (args.wiener or args.real or args.display):
         parser.error('--zoom is synthetic only and incompatible with --wiener')
     with tempfile.TemporaryDirectory(prefix='build-quality-',dir='.') as tmp:
         root = Path(tmp).resolve()
         if not args.skip_synth:
             synth(root,args)
+        if args.display:
+            display_test(root,args)
         if args.real:
             real(root,args)
