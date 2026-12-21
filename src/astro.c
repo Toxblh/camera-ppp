@@ -214,9 +214,9 @@ static void hot_rows(void *ctx, int y0, int y1)
 			float bg = RINGF(r + x, w), ex = p - bg, var = (a->nb * n + a->na * MAX(bg - bl, 0.f)); if (ex * ex < k2 * var) continue;   /* sums: variance grows with n */
 			/* On a lit wall the sum of many frames is so clean that fine detail, the edge of a window, a glint would all pass
 			 * the noise test. A hot pixel adds its own charge whatever the light: where that is under 30 % of the light it is
-			 * not worth a mark. And nothing is judged at or next to saturated samples. */
+			 * not worth a mark. And nothing is judged next to saturated samples or in bright surroundings. */
 			if (ex < .3f * (bg - bl)) continue;
-			if (MAX(MAX(p, MAX(r[x - 1], r[x + 1])), MAX(r[x - w], r[x + w])) - bl > sat) continue;
+			if (MAX(MAX(r[x - 1], r[x + 1]), MAX(r[x - w], r[x + w])) - bl > sat || bg - bl > .5f * sat) continue;   /* the pixel itself may well be full: the worst hot pixels are */
 			float lim = .15f * ex + 2.5f * sqrtf(var), mx = -1e30f; const int o[4] = { -1, 1, -w, w };
 			for (int q = 0; q < 4; q++) { const float *t = r + x + o[q]; mx = MAX(mx, *t - RINGF(t, w)); }
 			if (mx > lim) continue;
