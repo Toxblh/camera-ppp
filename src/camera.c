@@ -412,7 +412,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 		 * many frames keep the shadows clean anyway. */
 		AstroPlan pl = astro_plan(60, c->line_us, 65515); float want = c->tus * c->tgain; if (pl.exposure_us * pl.gain > want) { pl.gain = MAX(want / pl.exposure_us, PPP_LEAST_GAIN(c)); pl.exposure_us = MIN(pl.exposure_us, want / pl.gain); }
 		float m[9], wb[3]; c->m->eng->color(c->rg, c->bg, m, wb);
-		AstroOptions o = { .wb_r = wb[0], .wb_b = wb[2], .matrix = c->astro_m, .phase_pixels = 1, .crop = (c->m->eng->w - c->m->eng->out_w) / 2, .threads = 2, .noise_a = .172f * 16, .noise_b = .04f * 16, .noise_c = .105f * 16 };
+		AstroOptions o = { .wb_r = wb[0], .wb_b = wb[2], .matrix = c->astro_m, .lens = { c->m->eng->lens_table(0), c->m->eng->lens_table(1), c->m->eng->lens_table(2) }, .phase_pixels = 1, .crop = (c->m->eng->w - c->m->eng->out_w) / 2, .threads = 2, .noise_a = .172f * 16, .noise_b = .04f * 16, .noise_c = .105f * 16 };
 		memcpy(c->astro_m, m, sizeof m);
 		if (!(s->astro = astro_new(c->m->eng->w, c->m->eng->h, &o))) { s->error = g_strdup("Не хватило памяти для снимка звёзд"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
 		c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, pl.exposure_us, pl.gain); s->us = c->tus; s->gain = c->tgain; s->target = pl.frames; s->limit = (gint64) (pl.frames * pl.frame_s * 1.6e6); s->fixed = TRUE; s->quick = c->quick; s->quick_data = c->quick_data;
