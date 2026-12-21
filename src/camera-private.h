@@ -59,7 +59,7 @@ struct _PppCamera {
 	int steadiness;
 	PppQuick quick; gpointer quick_data;
 	/* GL */
-	int drawn; gint64 drawn_at; guint hist[2], hfb[2]; int hw, hh, hnow, hrot, screen; float hmap[6], hpx, hpy; guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
+	guint hist[2], hfb[2]; int hw, hh, hnow, hrot; float hzoom; guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
 };
 
 
@@ -72,9 +72,6 @@ void ppp_program(PppCamera *c, float ev, float tmax, float *us, float *gain);
 float ppp_slide(const guint16 *a, const guint16 *b, int n, int range, int *sure);
 void ppp_lens(PppCamera *c, int pos);
 guint ppp_program_gl(const char *vs, const char *fs, GError **error);
-gboolean ppp_past_begin(PppCamera *c, int w, int h);
-void ppp_past_end(PppCamera *c, int w, int h);
-void ppp_past_free(PppCamera *c);
 extern const char *PPP_VS;
 /* video.c */
 gboolean ppp_video_start(PppCamera *c, GError **error);
