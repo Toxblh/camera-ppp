@@ -12,6 +12,8 @@ typedef struct {
 	int bits;               /* 0 or 8: uint8_t, 10: native uint16_t with bits 0..9 populated */
 } PppShot;
 
+#define PPP_LIVE 3              /* bytes_per_sample for memory straight from the camera driver: high 8 bits first, low 2 on top of the second byte */
+
 typedef struct {
 	int used, reference;
 	double shake;           /* largest frame-to-reference shift, sensor pixels */
@@ -35,7 +37,8 @@ typedef struct {
 	float lamp[2];
 	/* sorted sample positions (y*w+x) found by dark calibration on this very phone */
 	void (*set_defects)(const unsigned *list, int n);
-	float black, noise;     /* black level; shot noise per unit of gain */
+	float black, noise;     /* black level of truncated 8-bit samples; shot noise per unit of gain */
+	float black10;          /* black level of 10-bit samples */
 } PppEngine;
 extern const PppEngine ppp_rear, ppp_front;
 #ifdef __cplusplus

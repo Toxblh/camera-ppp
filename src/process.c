@@ -55,7 +55,7 @@
 /* The phase vs ordinary green fit crosses unity at 64.39. The old
  * byte stream lost ~1.5 codes to truncation before black subtraction. */
 #define BLACK10 64.4f
-#define NOISE_A .045f
+#define NOISE_A .172f
 #define SHADE CAL_SHADE
 #define MATRIX CAL_M
 #define MATRIX_DAY CAL_DAY
@@ -216,7 +216,7 @@ static void light_from_cells(const float cells[48 * 64][3], float *orr, float *o
 /* Both input formats share the noise model and the calibration in 8-bit DN. */
 static inline unsigned sample(const uint8_t *p, size_t x, int wide)
 {
-	return wide ? ((const uint16_t *)p)[x] : p[x];
+	unsigned v = wide ? ((const uint16_t *)p)[x] : p[x]; return wide == 2 ? (v & 255) << 2 | v >> 14 : v;
 }
 static inline void put_sample(uint8_t *p, size_t x, int wide, unsigned v)
 {
@@ -226,10 +226,10 @@ static void estimate_light(const uint8_t *raw, int stride, int bps, float *orr, 
 {
 	float cells[48 * 64][3]; memset(cells, 0, sizeof cells);
 	for (int cy = 1; cy < 48; cy++) for (int cx = 1; cx < 64; cx++) {
-		int x0 = cx * (W / 64) & ~1, y0 = cy * (H / 49) & ~1; float s[3] = { 0 }; int clip = 0; int wide = bps == 2;
+		int x0 = cx * (W / 64) & ~1, y0 = cy * (H / 49) & ~1; float s[3] = { 0 }; int clip = 0; int wide = bps == PPP_LIVE ? 2 : bps == 2;
 		for (int j = 0; j < 16; j += 4) {
-			const uint8_t *a = raw + (size_t)(y0 + 2 + j) * stride + x0 * bps, *b = a + stride;
-			float k = wide ? .25f : 1.f;
+			const uint8_t *a = raw + (size_t)(y0 + 2 + j) * stride + x0 * (wide ? 2 : 1), *b = a + stride;
+			float k = wide ? .25f : 1.f; /* wide 2: as the camera driver leaves the samples */
 			for (int i = 0; i < 16; i += 2) {
 				float g = (sample(a,i+1,wide) + sample(b,i,wide)) * k;
 				s[0] += sample(a,i,wide) * k; s[1] += g * .5f; s[2] += sample(b,i+1,wide) * k; clip |= g > 480;
@@ -1036,4 +1036,4 @@ const PppEngine ppp_front
 #else
 const PppEngine ppp_rear
 #endif
-	= { W, H, PPP_OUT_W, PPP_OUT_H, develop, estimate_light, light_from_cells, color, lens_table, { .734f, .411f }, set_defects, BLACK, NOISE_A };
+	= { W, H, PPP_OUT_W, PPP_OUT_H, develop, estimate_light, light_from_cells, color, lens_table, { .734f, .411f }, set_defects, BLACK, NOISE_A, BLACK10 };

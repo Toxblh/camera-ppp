@@ -223,6 +223,14 @@ static void focus(PppCamera *c, const Buf *b)
 }
 
 /* ---- bursts ---- */
+/* The driver leaves the top 8 of the 10 bits in the first byte and the low two at the top of the second. Copied by rows: the
+ * camera's memory is slow to read sample by sample. */
+static guint8 *pack10(const Model *m, const guint8 *map, int stride)
+{
+	const int w = m->eng->w, h = m->eng->h; guint16 *dst = g_malloc((size_t) w * h * 2), row[4224]; const guint8 *src = map + (size_t) m->oy * stride + m->ox * 2;
+	for (int y = 0; y < h; y++, src += stride) { guint16 *d = dst + (size_t) y * w; memcpy(row, src, w * 2); for (int x = 0; x < w; x++) d[x] = (guint16) ((row[x] & 255) << 2 | row[x] >> 14); }
+	return (guint8 *) dst;
+}
 static void pack(const Model *m, const guint8 *map, int stride, guint8 *dst)
 {
 	const int w = m->eng->w, h = m->eng->h; const guint8 *src = map + (size_t) m->oy * stride + m->ox * 2;
@@ -295,10 +303,10 @@ static void calibrate(Shot *s)
 }
 static void work(gpointer p, gpointer data)
 {
-	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain, s->rg, s->bg, s->ev, s->zoom >= 1.95 ? 2 : 0 }; PppReport r = { 0 };
+	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain, s->rg, s->bg, s->ev, s->zoom >= 1.95 ? 2 : 0, 10 }; PppReport r = { 0 };
 	if (s->raw) { /* the burst itself, for tools/develop and the lab scripts */
-		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\n", s->us, s->gain, s->n); g_file_set_contents(m, t, -1, NULL);
-		for (int i = 0; i < s->n; i++) { g_autofree char *q = g_strdup_printf("%s/00-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[i], e->w, e->h, f); fclose(f); } }
+		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\n", s->us, s->gain, s->n); g_file_set_contents(m, t, -1, NULL);
+		for (int i = 0; i < s->n; i++) { g_autofree char *q = g_strdup_printf("%s/00-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[i], e->w * 2, e->h, f); fclose(f); } }
 	}
 	if (!rgb || e->develop(s->f, s->n, &in, rgb, &r)) s->error = g_strdup("Не хватило памяти для обработки"); else if (!write_jpeg(s, rgb)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
 	for (int i = 0; i < s->n; i++) g_free(s->f[i]);
@@ -314,13 +322,13 @@ static void submit(Shot *s)
 /* what the photo will roughly look like, long before it is developed */
 typedef struct { GBytes *rgb; int w, h, orient; PppQuick fn; gpointer data; } Quick;
 static gboolean quick_done(gpointer p) { Quick *q = p; q->fn(q->rgb, q->w, q->h, q->orient, q->data); g_bytes_unref(q->rgb); g_free(q); return G_SOURCE_REMOVE; }
-static void quick(PppCamera *c, const Shot *s, const guint8 *raw, float white)
+static void quick(PppCamera *c, const Shot *s, const guint8 *frame, float white)
 {
-	if (!c->quick) return; const PppEngine *e = s->m->eng; const int d = 16; int zw = e->w / s->zoom, zh = e->h / s->zoom, st = MAX(2, (int) (d / s->zoom) & ~1), w = zw / st, h = zh / st, x0 = (e->w - zw) / 2 & ~1, y0 = (e->h - zh) / 2 & ~1;
+	if (!c->quick) return; const guint16 *raw = (const guint16 *) frame; const PppEngine *e = s->m->eng; const int d = 16; int zw = e->w / s->zoom, zh = e->h / s->zoom, st = MAX(2, (int) (d / s->zoom) & ~1), w = zw / st, h = zh / st, x0 = (e->w - zw) / 2 & ~1, y0 = (e->h - zh) / 2 & ~1;
 	guint8 *o = g_malloc(w * h * 3), *q = o; float m[9], g[3], k = exp2f(s->ev) / MAX(white, .015f) / 239; e->color(s->rg, s->bg, m, g);
 	for (int y = 0; y < h; y++) for (int x = 0; x < w; x++, q += 3) {
-		float v[3] = { 0 }; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) { const guint8 *r = raw + (size_t) MIN(y0 + y * st + i * (st / 2 & ~1), e->h - 2) * e->w + MIN(x0 + x * st + j * (st / 2 & ~1), e->w - 2); v[0] += r[0]; v[1] += (r[1] + r[e->w]) * .5f; v[2] += r[e->w + 1]; }
-		int li = (y0 + y * st) * 16 / e->h * 17 + (x0 + x * st) * 16 / e->w; for (int i = 0; i < 3; i++) v[i] = MAX(v[i] / 4 - e->black, 0) * g[i] * e->lens_table(i)[li] * k;
+		float v[3] = { 0 }; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) { const guint16 *r = raw + (size_t) MIN(y0 + y * st + i * (st / 2 & ~1), e->h - 2) * e->w + MIN(x0 + x * st + j * (st / 2 & ~1), e->w - 2); v[0] += r[0]; v[1] += (r[1] + r[e->w]) * .5f; v[2] += r[e->w + 1]; }
+		int li = (y0 + y * st) * 16 / e->h * 17 + (x0 + x * st) * 16 / e->w; for (int i = 0; i < 3; i++) v[i] = MAX(v[i] / 16 - e->black10 / 4, 0) * g[i] * e->lens_table(i)[li] * k;
 		float p[3]; for (int i = 0; i < 3; i++) p[i] = MAX(m[3*i] * v[0] + m[3*i+1] * v[1] + m[3*i+2] * v[2], 0); float l = .2126f * p[0] + .7152f * p[1] + .0722f * p[2] + 1e-4f, t = CLAMP((log2f(l) + 12) * 10, 0, 159.9f), f = exp2f(CAL_TONE[(int) t]) / l;
 		for (int i = 0; i < 3; i++) q[i] = CLAMP(powf(MIN(p[i] * f, 1), 1 / 2.2f) * 255, 0, 255);
 	}
@@ -346,7 +354,7 @@ static gpointer run(gpointer p)
 		if (w) { if (c->settle || c->fwait || (!w->n && c->fstate == PPP_FOCUS_SEEKING && g_get_monotonic_time() - w->t0 < 900000)) w = NULL; else if (c->wskip) { c->wskip--; w = NULL; } }
 		g_mutex_unlock(&c->lock);
 		if (w) { /* tripod: copy while the next frame is being exposed */
-			w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); if (!w->n && !w->dark) quick(c, w, w->f[0], c->white); w->n++; w->us = q->us; w->gain = q->gain;
+			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else w->f[w->n] = pack10(c->m, q->map, c->stride); if (!w->n && !w->dark) quick(c, w, w->f[0], c->white); w->n++; w->us = q->us; w->gain = q->gain;
 			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
 			if (w->n == w->target) { g_mutex_lock(&c->lock); c->want = NULL; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); submit(w); }
 		}
@@ -355,7 +363,7 @@ static gpointer run(gpointer p)
 		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms);
 		g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, c->px, c->py, c->sx, c->sy }; g_mutex_unlock(&c->vlock); g_atomic_int_set(&c->shown, c->seq);
 		g_mutex_unlock(&c->lock); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q);
-		if (c->seq % (c->seq < 40 ? 8 : 24) == 1) { float rg, bg; g_mutex_unlock(&c->lock); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, 2, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : .25f; c->rg += a * (rg - c->rg); c->bg += a * (bg - c->bg); }
+		if (c->seq % (c->seq < 40 ? 8 : 24) == 1) { float rg, bg; g_mutex_unlock(&c->lock); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : .25f; c->rg += a * (rg - c->rg); c->bg += a * (bg - c->bg); }
 		c->held[c->nheld++] = b.index;
 		while (c->nheld > 2 && (c->nheld > HOLD || c->nheld + c->nfrozen > c->nb - 5)) { queue(c, c->held[0]); memmove(c->held, c->held + 1, --c->nheld * sizeof *c->held); }
 		g_mutex_unlock(&c->lock);
@@ -366,7 +374,7 @@ static gpointer run(gpointer p)
 static gpointer copy_run(gpointer p)
 {
 	Copy *k = p; PppCamera *c = k->c; Shot *s = k->s;
-	for (int i = 0; i < s->n; i++) { s->f[i] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, c->b[k->id[i]].map, c->stride, s->f[i]); if (!i) quick(c, s, s->f[0], c->white); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
+	for (int i = 0; i < s->n; i++) { s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride); if (!i) quick(c, s, s->f[0], c->white); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
 	submit(s); g_free(k); return NULL;
 }
 void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, gboolean raw, PppDone done, gpointer data)
@@ -494,7 +502,7 @@ gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
 	float m[9], wb[3]; c->m->eng->color(rg, bg, m, wb);
 	glUseProgram(c->prog); glBindVertexArray(c->vao); glBindTexture(GL_TEXTURE_2D, c->tex[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, c->lens); glActiveTexture(GL_TEXTURE2); look_for(c, m);
 #define U(n) glGetUniformLocation(c->prog, n)
-	glUniform2f(U("texel"), 1.f / c->w, 1.f / c->h); glUniform2f(U("noise"), c->m->eng->noise * gain, .3f + .02f * gain * gain); glUniform1i(U("raw"), 0); glUniform1i(U("lens"), 1); glUniform1i(U("look"), 2); glUniform3fv(U("wb"), 1, wb); glUniform1f(U("k"), k); glUniform1f(U("black"), c->m->eng->black);
+	glUniform2f(U("texel"), 1.f / c->w, 1.f / c->h); glUniform2f(U("noise"), c->m->eng->noise * gain, .04f + .105f * gain * gain); glUniform1i(U("raw"), 0); glUniform1i(U("lens"), 1); glUniform1i(U("look"), 2); glUniform3fv(U("wb"), 1, wb); glUniform1f(U("k"), k); glUniform1f(U("black"), c->m->eng->black);
 	glUniformMatrix3x2fv(U("map"), 1, GL_FALSE, map); glUniform2f(U("size"), c->m->eng->w, c->m->eng->h); float cut = (c->m->eng->w - c->m->eng->out_w) / 2; glUniform2f(U("off"), cut, cut); glUniform2i(U("org"), c->m->ox, c->m->oy);
 	glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDrawArrays(GL_TRIANGLES, 0, 3);
 	GLint shown = 0, kind = 0; glBindFramebuffer(GL_FRAMEBUFFER, screen); glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &kind); if (kind == GL_TEXTURE) glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &shown);
