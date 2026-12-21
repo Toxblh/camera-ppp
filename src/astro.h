@@ -18,6 +18,8 @@ typedef struct {
 	const float *matrix;      /* 3x3 camera to sRGB, row major; NULL: the daylight matrix of the rear camera */
 	const unsigned *defects;  /* sorted y*w+x from the dark calibration, may be NULL; not kept, copied */
 	int ndefects;
+	const float *glow;        /* smooth dark signal per unit of gain and second in cells of 64 px (PppDark.glow), may be NULL; not kept, copied */
+	int glow_w, glow_h;
 	int phase_pixels;         /* 1: the IMX258 phase detection sites are in the frames (default for the rear camera) */
 	int threads;              /* 0: 4 */
 	int crop;                 /* border left out of the picture: astro_finish writes (w-2*crop) x (h-2*crop) */
@@ -37,7 +39,9 @@ typedef struct {
 	int frames, aligned;      /* frames added; frames whose sky was tracked */
 	int stars, matched;       /* reference stars; those found in the last frame */
 	float rms;                /* fit residual of the last frame, pixels */
-	float drift;              /* how far the sky has moved at the picture centre since the first frame, pixels */
+	float drift;              /* how far the sky has moved since the first frame where it moved most, pixels */
+	float turn;               /* how fast the sky turns against the camera, 1 = the rate of the stars. Above 1.05 while the
+	                             frames are back to back: the phone is moving, or focal_px is too small */
 	float k1;                 /* distortion in use */
 	float sky_part;           /* share of the picture that is sky */
 	int hot;                  /* hot pixels found during the run */
@@ -58,7 +62,7 @@ typedef struct {
  * in lines (IMX258: 65515). */
 AstroPlan astro_plan(double seconds, double line_us, int max_lines);
 
-Astro *astro_new(int w, int h, const AstroOptions *opt);   /* NULL when memory is short; about 41 bytes a pixel in the worst case */
+Astro *astro_new(int w, int h, const AstroOptions *opt);   /* NULL when memory is short; 13 bytes a pixel, w and h multiples of 32 */
 /* One frame: w*h 10-bit samples, RGGB. Defective and phase pixels are repaired in place. exposure in seconds, gain as in
  * PppShot. Returns 0, or -1 when the frame could not be used at all. Takes about as long as status.ms_last says. */
 int astro_add(Astro *a, uint16_t *raw, double exposure, double gain);

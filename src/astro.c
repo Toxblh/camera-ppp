@@ -8,7 +8,8 @@
  * anything above is digital and only clips bright stars sooner. Read noise then weighs 3 to 4 electrons a frame against a
  * sky of 0.1 to 2, so every frame is read-noise limited and depth grows with the square root of the frame count.
  *
- * The method. Nothing is kept but running sums (41 bytes a pixel, 171 MB for 13 MP, however long the capture):
+ * The method. Nothing is kept but running sums (13 bytes a pixel, 171 MB for 13 MP, however long the capture; about
+ * 200 MB while finishing, besides the picture itself):
  *   ground  every frame added on the sensor grid: whatever stands still stays sharp
  *   sky     every frame added where the sky was in the first frame. Green on the full grid, from the green sites around
  *           the true position; red and blue on a grid of half the size, from the nearest site of their colour. No
@@ -65,14 +66,17 @@ struct Astro {
 	uint16_t *cg, *cr, *cb;     /* samples in them */
 	int n, aligned, coast;
 	double R[9], Rvel[9];       /* first frame to this frame; the step of the last frame */
-	float k1;
+	float k1; double k1cost[9]; int k1n;
 	Star *st; int nst;
+	float lights[64][2]; int nlights;   /* lamps on the ground that were first taken for stars */
 	int gw, gh; float *gx, *gy; /* where the nodes of the reference grid fall in the current frame */
 	int mw, mh; uint8_t *ground; float *cellv; uint8_t *cellt; int have_mask;
 	unsigned *bad; int nbad, capbad, nlist; uint8_t *badbit;
 	long rejected; int hot;
 	float rms; int matched; double drift;
 	double ms_last, ms_sum;
+	double seconds, eg;         /* time on the sky since the first frame; sum of exposure * gain */
+	float *glow;
 	float sky_part;
 	int finished;
 };
@@ -138,26 +142,26 @@ static int solve3(double A[9], double b[3], double *x)
 
 /* Fit the rotation that takes the reference rays to the measured ones. R is the start and the result.
  * Returns the number of stars that agree and their rms residual in pixels. */
-static int fit_rotation(const Astro *a, float k1, double *R, float *rms, int mark)
+static int fit_rotation(const Astro *a, float k1, double *R, float *rms, int mark, const double (*refs)[3])
 {
-	int in = 0; double f = a->o.focal_px, ss = 0;
+	int in = 0; double f = a->o.focal_px, ss = 0, sw = 0;
 	for (int it = 0; it < 6; it++) {
-		double A[9] = { 1e-12, 0, 0, 0, 1e-12, 0, 0, 0, 1e-12 }, b[3] = { 0 }; in = 0; ss = 0; double huber = it < 2 ? 2. : .7, cut = it < 2 ? 12. : it < 4 ? 4. : 2.5;
+		double A[9] = { 1e-12, 0, 0, 0, 1e-12, 0, 0, 0, 1e-12 }, b[3] = { 0 }; in = 0; ss = 0; sw = 0; double huber = it < 2 ? 2. : .7, cut = it < 2 ? 12. : it < 4 ? 4. : 2.5;
 		for (int i = 0; i < a->nst; i++) { Star *s = &a->st[i]; if (!s->ok) continue;
 			double m[3], ref[3], p[3], e[3]; ray_of(a, k1, s->mx, s->my, m); ray_of(a, k1, s->x0, s->y0, ref);
 			/* the improved ray is in terms of the distortion it was gathered with; the first position is always valid */
-			if (s->seen > 4) memcpy(ref, s->ray, sizeof ref);
+			if (refs) memcpy(ref, refs[i], sizeof ref); else if (s->seen > 4) memcpy(ref, s->ray, sizeof ref);
 			rot(R, ref, p); for (int j = 0; j < 3; j++) e[j] = m[j] - p[j];
 			double r = sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]) * f / (p[2] * p[2] + 1e-9) * p[2];   /* about pixels */
 			if (r > cut) { if (mark && it == 5) s->ok = 0; continue; }
-			double w = MIN(s->snr * s->snr, 2500.) * (r < huber ? 1 : huber / r);   /* a centroid is as good as its signal to noise */ in++; ss += r * r;
+			double w = MIN(s->snr * s->snr, 2500.) * (r < huber ? 1 : huber / r);   /* a centroid is as good as its signal to noise */ in++; ss += r * r * w; sw += w;
 			for (int j = 0; j < 3; j++) for (int k = 0; k < 3; k++) A[j * 3 + k] += w * ((j == k) - p[j] * p[k]);
 			b[0] += w * (p[1] * e[2] - p[2] * e[1]); b[1] += w * (p[2] * e[0] - p[0] * e[2]); b[2] += w * (p[0] * e[1] - p[1] * e[0]);
 		}
 		double om[3], d[9]; if (in < 1 || !solve3(A, b, om)) break; rodrigues(om, d); mat_mul(d, R, R);
 	}
 	if (mark && getenv("ASTRO_TRACE") && a->n % 40 == 0) for (int i = 0; i < a->nst; i++) { const Star *s = &a->st[i]; double ref[3], p[3], x = 0, y = 0; ray_of(a, k1, s->x0, s->y0, ref); if (s->seen > 4) memcpy(ref, s->ray, sizeof ref); rot(R, ref, p); pixel_of(a, k1, p, &x, &y); fprintf(stderr, "  star %2d flux %7.0f at %6.0f %6.0f ok %d seen %3d res %+.2f %+.2f\n", i, s->flux, s->mx, s->my, s->ok, s->seen, s->mx - x, s->my - y); }
-	*rms = in ? sqrt(ss / in) : 0; return in;
+	*rms = in ? sqrt(ss / sw) : 0; return in;
 }
 
 /* where the reference grid falls in the frame turned by R */
@@ -275,6 +279,14 @@ static void stars_from(Astro *a, const Found *f, int n)
 	a->nst = 0; for (int i = 0; i < n && a->nst < MAX_STARS; i++) { Star *s = &a->st[a->nst++]; memset(s, 0, sizeof *s); s->x0 = s->mx = f[i].x; s->y0 = s->my = f[i].y; s->flux = f[i].flux; s->snr = f[i].snr; s->ok = 1; ray_of(a, a->k1, s->x0, s->y0, s->ray); }
 }
 
+/* how far the sky has carried a point of the first frame by now, pixels */
+static float moved(const Astro *a, float x0, float y0)
+{
+	double r[3], p[3], x, y; ray_of(a, a->k1, x0, y0, r); rot(a->R, r, p); return pixel_of(a, a->k1, p, &x, &y) ? hypot(x - x0, y - y0) : 1e9f;
+}
+/* a light on the ground taken for a star: the sky has moved on and it has not */
+static int stands_still(const Astro *a, const Star *s) { float d = moved(a, s->x0, s->y0); return d > 1.5f && hypotf(s->mx - s->x0, s->my - s->y0) < .4f * d; }
+
 /* Find the reference stars in this frame, near where R says they are. */
 static int track(Astro *a, const uint16_t *raw, const double *R, int reach)
 {
@@ -331,7 +343,7 @@ static void update_mask(Astro *a)
 	rows(a, mh, 1, cell_rows, a);
 	uint8_t *sky = calloc(N, 1), *seen = calloc(N, 1); int *stack = malloc(N * sizeof *stack), seeds = 0;
 	if (a->drift < 1.5) return;   /* nothing has moved yet: nothing can be told apart, and nothing can smear */
-	for (int i = 0; i < a->nst; i++) { const Star *s = &a->st[i]; if (!s->ok || s->seen < 3 || hypotf(s->mx - s->x0, s->my - s->y0) < .5f * a->drift) continue;   /* a lamp on the ground stays put */
+	for (int i = 0; i < a->nst; i++) { const Star *s = &a->st[i]; if (!s->ok || s->seen < 3 || stands_still(a, s)) continue;
 		int cx = (int) s->mx / CELL, cy = (int) s->my / CELL; if (cx < 0 || cy < 0 || cx >= mw || cy >= mh) continue; sky[cy * mw + cx] = 2; seeds++; }
 	if (seeds < 3) { free(sky); free(seen); free(stack); return; }   /* no sky to speak of: keep what we had */
 	/* grow from the stars through smooth cells whose level is close to the sky already found around them */
@@ -358,6 +370,8 @@ static void update_mask(Astro *a)
 		if (size <= 64 && !edge) for (int k = 0; k < size; k++) sky[members[k]] = 1; free(members);
 	}
 	if (getenv("ASTRO_TRACE")) { int t = 0, k1 = 0, k2 = 0; for (int i = 0; i < N; i++) { t += a->cellt[i]; k1 += sky[i] == 1; k2 += sky[i] == 2; } fprintf(stderr, "mask n %d: seeds %d textured %d grown %d seedcells %d\n", n, seeds, t, k1, k2); }
+	/* a lamp is no planet: where a light stood still, the ground stays ground whatever surrounds it */
+	for (int i = 0; i < a->nlights; i++) { int cx = (int) a->lights[i][0] / CELL, cy = (int) a->lights[i][1] / CELL; for (int y = MAX(cy - 2, 0); y <= MIN(cy + 2, mh - 1); y++) for (int x = MAX(cx - 2, 0); x <= MIN(cx + 2, mw - 1); x++) sky[y * mw + x] = 0; }
 	int g = 0; for (int i = 0; i < N; i++) { a->ground[i] = !sky[i]; g += !sky[i]; } a->have_mask = 1; a->sky_part = 1 - (float) g / N;
 	if (getenv("ASTRO_TRACE")) { char nm[256]; snprintf(nm, sizeof nm, "%s-%d.pgm", getenv("ASTRO_TRACE"), n); FILE *d = fopen(nm, "wb"); if (d) { fprintf(d, "P5 %d %d 3\n", mw, mh); for (int i = 0; i < N; i++) fputc(a->ground[i] + 2 * a->cellt[i], d); fclose(d); } }
 	free(sky); free(seen); free(stack);
@@ -415,28 +429,33 @@ static void sky_rows(void *ctx, int y0, int y1)
 	pthread_mutex_lock(&job->lock); job->rejected += rej; pthread_mutex_unlock(&job->lock);
 }
 
-/* Refine the distortion: with a wrong k1 the stars near the corners run ahead of or behind the fitted rotation. */
+/* Refine the distortion. With a wrong k1 the stars near the corners run ahead of or behind the fitted rotation, more so
+ * the further the sky has turned. Nine values around the one in use are tried on every frame against the gathered star
+ * positions, their misfit is summed over twelve frames, and k1 moves most of the way to the best. */
+#define K1_STEP .01f
 static void refine_k1(Astro *a)
 {
-	if (a->o.fit_k1 < 0 || a->drift < 10 || a->matched < 25) return;
-	float best = a->k1, be = 1e30f; int ok0[MAX_STARS]; for (int i = 0; i < a->nst; i++) ok0[i] = a->st[i].ok;
-	for (int pass = 0; pass < 2; pass++) { float c = best, step = pass ? .004f : .02f;
-		for (int i = -4; i <= 4; i++) { float k = c + i * step, rms; double R[9]; memcpy(R, a->R, sizeof R);
-			/* the improved rays belong to the old k1: judge by the first positions only */
-			int seen[MAX_STARS]; for (int j = 0; j < a->nst; j++) { seen[j] = a->st[j].seen; a->st[j].seen = 0; a->st[j].ok = ok0[j]; }
-			int in = fit_rotation(a, k, R, &rms, 0); for (int j = 0; j < a->nst; j++) a->st[j].seen = seen[j];
-			if (in >= a->matched * 3 / 4 && rms < be) { be = rms; best = k; } }
-	}
+	if (a->o.fit_k1 < 0 || a->drift < 8 || a->matched < 8) return;
+	double (*refs)[3] = malloc(a->nst * sizeof *refs), (*pix)[2] = malloc(a->nst * sizeof *pix); int ok0[MAX_STARS];
+	for (int i = 0; i < a->nst; i++) { Star *s = &a->st[i]; ok0[i] = s->ok; pix[i][0] = s->x0; pix[i][1] = s->y0; if (s->seen > 4) pixel_of(a, a->k1, s->ray, &pix[i][0], &pix[i][1]); }   /* where it was in the first frame: a measurement, whatever k1 is */
+	for (int c = 0; c < 9; c++) { float k = a->k1 + (c - 4) * K1_STEP, rms; double R[9]; memcpy(R, a->R, sizeof R);
+		for (int i = 0; i < a->nst; i++) { ray_of(a, k, pix[i][0], pix[i][1], refs[i]); a->st[i].ok = ok0[i]; }
+		int in = fit_rotation(a, k, R, &rms, 0, refs); a->k1cost[c] += in >= a->matched * 3 / 4 ? rms * rms : 9; }
 	for (int i = 0; i < a->nst; i++) a->st[i].ok = ok0[i];
-	if (fabsf(best - a->k1) < .002f) return;
-	/* move gently, and gather the rays anew in the new terms */
-	a->k1 += .5f * (best - a->k1); for (int i = 0; i < a->nst; i++) { Star *s = &a->st[i]; s->seen = 0; memset(s->acc, 0, sizeof s->acc); ray_of(a, a->k1, s->x0, s->y0, s->ray); }
-	float rms; fit_rotation(a, a->k1, a->R, &rms, 0);
+	if (++a->k1n >= 12) {
+		int b = 4; for (int c = 0; c < 9; c++) if (a->k1cost[c] < a->k1cost[b] * .995) b = c;
+		float off = b - 4; if (b > 0 && b < 8) { double l = a->k1cost[b - 1], m = a->k1cost[b], r = a->k1cost[b + 1], d = l - 2 * m + r; if (d > 1e-12) off += .5 * (l - r) / d; }
+		float k = CLAMP(a->k1 + .8f * off * K1_STEP, -.15f, .15f); memset(a->k1cost, 0, sizeof a->k1cost); a->k1n = 0;
+		if (fabsf(k - a->k1) > 2e-4f) { /* the same star positions in the new terms */
+			for (int i = 0; i < a->nst; i++) { Star *s = &a->st[i]; ray_of(a, k, pix[i][0], pix[i][1], s->ray); for (int j = 0; j < 3; j++) s->acc[j] = s->ray[j] * s->seen; }
+			a->k1 = k; float rms; fit_rotation(a, a->k1, a->R, &rms, 0, NULL); }
+	}
+	free(refs); free(pix);
 }
 
 int astro_add(Astro *a, uint16_t *raw, double exposure, double gain)
 {
-	if (a->finished) return -1; double t0 = now_ms(); (void) exposure; const int plain = a->o.flags & ASTRO_PLAIN;
+	if (a->finished) return -1; double t0 = now_ms(); const int plain = a->o.flags & ASTRO_PLAIN; if (a->n) a->seconds += exposure; a->eg += exposure * gain;
 	a->na = a->o.noise_a * gain; a->nb = a->o.noise_b + a->o.noise_c * gain * gain;
 	if (a->o.phase_pixels) { void *c[2] = { a, raw }; rows(a, a->h, 32, repair_phase, c); }
 	repair_list(a, raw, 0);
@@ -447,9 +466,9 @@ int astro_add(Astro *a, uint16_t *raw, double exposure, double gain)
 	if (!plain) {
 		if (a->n == 1) { Found *f = malloc(MAX_STARS * sizeof *f); int n = detect(a, raw, f, MAX_STARS); stars_from(a, f, n); free(f); mat_id(a->R); mat_id(a->Rvel); sky = 1; a->matched = n; a->rms = 0; }
 		else {
-			double R[9]; mat_mul(a->Rvel, a->R, R); int n = track(a, raw, R, 2), in = n ? fit_rotation(a, a->k1, R, &a->rms, 1) : 0;
+			double R[9]; mat_mul(a->Rvel, a->R, R); int n = track(a, raw, R, 2), in = n ? fit_rotation(a, a->k1, R, &a->rms, 1, NULL) : 0;
 			if (in < MAX(3, a->nst / 8) && a->nst >= 3) { /* lost: look wider, from where we last knew */
-				memcpy(R, a->R, sizeof R); if (reacquire(a, raw, R)) { n = track(a, raw, R, 3); in = n ? fit_rotation(a, a->k1, R, &a->rms, 1) : 0; }
+				memcpy(R, a->R, sizeof R); if (reacquire(a, raw, R)) { n = track(a, raw, R, 3); in = n ? fit_rotation(a, a->k1, R, &a->rms, 1, NULL) : 0; }
 			}
 			if (in >= 3 || (in >= 2 && a->nst < 6)) {
 				double Rt[9], d[9]; mat_t(a->R, Rt); mat_mul(R, Rt, d);
@@ -461,14 +480,15 @@ int astro_add(Astro *a, uint16_t *raw, double exposure, double gain)
 			} else if (a->aligned > 3 && a->coast < 30) { /* a cloud: the sky goes on turning as it did */
 				mat_mul(a->Rvel, a->R, a->R); a->coast++; a->matched = 0; sky = 1;
 			} else a->matched = 0;
-			if (sky) { double c[3] = { 0, 0, 1 }, p[3], x, y; rot(a->R, c, p); if (pixel_of(a, 0, p, &x, &y)) a->drift = hypot(x - (a->w - 1) * .5, y - (a->h - 1) * .5);
-				/* a light on the ground taken for a star stays where it was while the sky moves on: it stops matching and goes */
-				if (a->drift > 3) for (int i = 0; i < a->nst; i++) { Star *s = &a->st[i]; if (s->lost > 20 || (s->lost > 6 && s->seen < 3) || (s->lost && hypotf(s->mx - s->x0, s->my - s->y0) < .25f * a->drift)) { *s = a->st[--a->nst]; i--; } } }
+			if (sky) { /* the largest movement anywhere in the picture: about the pole the centre may stand still */
+				float d = 0; for (int j = 0; j < 9; j++) { float m = moved(a, (j % 3) * (a->w - 1) * .5f, (j / 3) * (a->h - 1) * .5f); if (m < 1e8f) d = MAX(d, m); } a->drift = d;
+				if (a->drift > 3) for (int i = 0; i < a->nst; i++) { Star *s = &a->st[i]; int still = s->lost && stands_still(a, s); if (still && a->nlights < 64) { a->lights[a->nlights][0] = s->x0; a->lights[a->nlights++][1] = s->y0; }
+					if (s->lost > 20 || (s->lost > 6 && s->seen < 3) || still) { *s = a->st[--a->nst]; i--; } } }
 		}
 	}
 	if (sky) {
 		if (a->n >= 4 && (a->n & (a->n - 1)) == 0) update_mask(a);
-		if (a->n % 16 == 0) refine_k1(a);
+		refine_k1(a);
 		build_grid(a); rows(a, a->h, CELL, sky_rows, &job); a->rejected += job.rejected; a->aligned++;
 	}
 	a->ms_last = now_ms() - t0; a->ms_sum += a->ms_last; return 0;
@@ -492,16 +512,18 @@ Astro *astro_new(int w, int h, const AstroOptions *opt)
 	if (!plain) { a->sg = calloc(n, sizeof(float)); a->cg = calloc(n, 2); a->sr = calloc(q, sizeof(float)); a->sb = calloc(q, sizeof(float)); a->cr = calloc(q, 2); a->cb = calloc(q, 2); ok = ok && a->sg && a->cg && a->sr && a->sb && a->cr && a->cb; }
 	if (!ok) { astro_free(a); return NULL; }
 	for (int i = 0; i < o->ndefects; i++) if (o->defects[i] < n) bad_add(a, o->defects[i]); a->nlist = a->nbad; o->defects = NULL;
+	if (o->glow && o->glow_w > 0 && o->glow_h > 0) { a->glow = malloc((size_t) o->glow_w * o->glow_h * sizeof(float)); if (a->glow) memcpy(a->glow, o->glow, (size_t) o->glow_w * o->glow_h * sizeof(float)); } o->glow = NULL;
 	mat_id(a->R); mat_id(a->Rvel); a->sky_part = plain ? 0 : 1; return a;
 }
 void astro_free(Astro *a)
 {
 	if (!a) return; free(a->gsum); free(a->sg); free(a->sr); free(a->sb); free(a->cg); free(a->cr); free(a->cb); free(a->st); free(a->badbit); free(a->bad);
-	free(a->ground); free(a->cellv); free(a->cellt); free(a->gx); free(a->gy); free(a);
+	free(a->ground); free(a->cellv); free(a->cellt); free(a->gx); free(a->gy); free(a->glow); free(a);
 }
 void astro_status(const Astro *a, AstroStatus *s)
 {
-	*s = (AstroStatus) { a->n, a->aligned, a->nst, a->matched, a->rms, a->drift, a->k1, a->sky_part, a->hot, a->rejected, a->ms_last, a->n ? a->ms_sum / a->n : 0 };
+	double ang = acos(CLAMP((a->R[0] + a->R[4] + a->R[8] - 1) / 2, -1., 1.));
+	*s = (AstroStatus) { a->n, a->aligned, a->nst, a->matched, a->rms, a->drift, a->seconds > 0 ? ang / a->seconds / SIDEREAL : 0, a->k1, a->sky_part, a->hot, a->rejected, a->ms_last, a->n ? a->ms_sum / a->n : 0 };
 }
 
 static uint8_t g_gamma[4097];
@@ -513,7 +535,7 @@ void astro_preview(Astro *a, uint8_t *rgb, int pw, int ph)
 	const int w = a->w, h = a->h, n = MAX(a->n, 1); float *v = malloc((size_t) pw * ph * 3 * sizeof *v), *lum = malloc((size_t) pw * ph * sizeof *lum); gamma_init();
 	const float wr = a->o.wb_r, wb = a->o.wb_b;
 	for (int py = 0; py < ph; py++) for (int px = 0; px < pw; px++) {
-		int x0 = (int) ((long) px * w / pw) & ~1, x1 = (int) ((long) (px + 1) * w / pw) & ~1, y0 = (int) ((long) py * h / ph) & ~1, y1 = (int) ((long) (py + 1) * h / ph) & ~1, sx = MAX(2, (x1 - x0) / 4 & ~1), sy = MAX(2, (y1 - y0) / 4 & ~1);
+		int x0 = (int) ((long) px * w / pw) & ~1, x1 = (int) ((long) (px + 1) * w / pw) & ~1, y0 = (int) ((long) py * h / ph) & ~1, y1 = (int) ((long) (py + 1) * h / ph) & ~1, sx = MAX(2, (x1 - x0) / 8 & ~1), sy = MAX(2, (y1 - y0) / 8 & ~1);
 		double s[3] = { 0 }, c[3] = { 0 }, f[3] = { 0 }; int fc = 0;
 		for (int y = y0; y < y1 - 1; y += sy) for (int x = x0; x < x1 - 1; x += sx) {
 			const float *g = a->gsum + (size_t) y * w + x; f[0] += g[0]; f[1] += (g[1] + g[w]) * .5f; f[2] += g[w + 1]; fc++;
@@ -525,8 +547,9 @@ void astro_preview(Astro *a, uint8_t *rgb, int pw, int ph)
 		lum[(size_t) py * pw + px] = o[0] + 2 * o[1] + o[2];
 	}
 	size_t np = (size_t) pw * ph; float *t = malloc(np * sizeof *t); memcpy(t, lum, np * sizeof *t); qsort(t, np, sizeof *t, cmp_f);
-	float lo = t[np / 10], hi = t[np - 1 - np / 400], k = 1 / MAX(hi - lo, 1e-3f) * 4; free(t);
-	for (size_t i = 0; i < np; i++) for (int c = 0; c < 3; c++) { float x = (v[i * 3 + c] - lo * (c == 1 ? .25f : .25f)) * k + .01f; rgb[i * 3 + c] = to8(x / (1 + x) * 1.25f); }
+	/* the darkest tenth just above black, the middle of the picture a dim grey, the brightest places short of white */
+	float lo = t[np / 10], med = t[np / 2], hi = t[np - 1 - np / 400], black = lo - (hi - lo) * .01f, k = MIN(.05f / MAX(med - black, 1e-4f), .9f / MAX(hi - black, 1e-4f)); free(t);
+	for (size_t i = 0; i < np; i++) for (int c = 0; c < 3; c++) rgb[i * 3 + c] = to8((v[i * 3 + c] * 4 - black) * k);
 	free(v); free(lum);
 }
 
@@ -563,10 +586,15 @@ static void norm_rows(void *ctx, int y0, int y1)
 	/* where the sky sum has a quarter of the frames or fewer (beside the ground, at the edges it left) the plain sum is the
 	 * better picture: a little trail against a lot of noise */
 	const int few = a->aligned / 4;
+	float *dk = a->glow ? malloc(w * sizeof *dk) : NULL; const float eg = a->eg / a->n;
 	for (int y = y0; y < y1; y++) { float *g = a->gsum + (size_t) y * w; for (int x = 0; x < w; x++) g[x] = g[x] * inv - bl;
-		if (!a->sg) continue; float *s = a->sg + (size_t) y * w; const uint16_t *c = a->cg + (size_t) y * w; for (int x = 0; x < w; x++) s[x] = c[x] > few ? s[x] / c[x] : HOLE;
+		if (dk) { /* the dark signal of this row, between the centres of the cells */
+			const int gw = a->o.glow_w, gh = a->o.glow_h; float fy = (y - 31.5f) / 64; int iy = CLAMP((int) floorf(fy), 0, gh - 2); fy = CLAMP(fy - iy, 0.f, 1.f); if (gh < 2) { iy = 0; fy = 0; }
+			for (int x = 0; x < w; x++) { float fx = (x - 31.5f) / 64; int ix = CLAMP((int) floorf(fx), 0, gw - 2); fx = CLAMP(fx - ix, 0.f, 1.f); const float *q = a->glow + iy * gw + ix; const float *q2 = gh < 2 ? q : q + gw; dk[x] = ((q[0] * (1 - fx) + q[1] * fx) * (1 - fy) + (q2[0] * (1 - fx) + q2[1] * fx) * fy) * eg; g[x] -= dk[x]; } }
+		if (!a->sg) continue; float *s = a->sg + (size_t) y * w; const uint16_t *c = a->cg + (size_t) y * w; for (int x = 0; x < w; x++) s[x] = c[x] > few ? s[x] / c[x] - (dk ? dk[x] : 0) : HOLE;
 		if (y & 1) continue; float *r = a->sr + (size_t) (y / 2) * hw, *b = a->sb + (size_t) (y / 2) * hw; const uint16_t *cr = a->cr + (size_t) (y / 2) * hw, *cb = a->cb + (size_t) (y / 2) * hw;
-		for (int x = 0; x < hw; x++) { r[x] = cr[x] > few ? r[x] / cr[x] : HOLE; b[x] = cb[x] > few ? b[x] / cb[x] : HOLE; } }
+		for (int x = 0; x < hw; x++) { float k = dk ? dk[2 * x] : 0; r[x] = cr[x] > few ? r[x] / cr[x] - k : HOLE; b[x] = cb[x] > few ? b[x] / cb[x] - k : HOLE; } }
+	free(dk);
 }
 static void green_rows(void *ctx, int y0, int y1)
 { /* green of the ground at red and blue sites: along the direction in which it changes less */
@@ -626,6 +654,8 @@ static void out_rows(void *ctx, int y0, int y1)
 			}
 			if (!from_sum) { ground_rgb(a, f->gg, x, y, v); v[0] *= lens[x] * a->o.wb_r; v[1] *= lens[w + x]; v[2] *= lens[2 * w + x] * a->o.wb_b; }
 			if (sky) { float X = 2.f * x / (w - 1) - 1; for (int c = 0; c < 3; c++) { float bg = ((pc[c][3] * X + pc[c][2]) * X + pc[c][1]) * X + pc[c][0]; v[c] += f->ped[c] - grad * bg - (1 - grad) * f->bg0[c]; } }
+			/* the ground moves with the general level of the sky, so that the two keep their relation; only the gradient is the sky's own */
+			else if (f->have_sky) for (int c = 0; c < 3; c++) v[c] += f->ped[c] - f->bg0[c];
 			if (lin) { lin[0] = v[0]; lin[1] = v[1]; lin[2] = v[2]; lin += 3; }
 			float r = v[0] * f->gain, g = v[1] * f->gain, b = v[2] * f->gain, L = MAX(r, MAX(g, b));
 			if (L > .4f) { float k = (.4f + .6f * (1 - expf(-(L - .4f) / .6f))) / L; r *= k; g *= k; b *= k; }   /* bright stars roll off with their colour */

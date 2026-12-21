@@ -9,7 +9,7 @@ g = cv2.imread(P + '-ground.pgm', -1); H, W = g.shape
 S = np.loadtxt(P + '-stars.txt'); T = [l.split() for l in open(P + '-truth.txt')]
 house = [list(map(int, t[1:5])) for t in T if t[0] == 'house'][0]; hot = np.array([[float(v) for v in t[1:5]] for t in T if t[0] == 'hot'])
 sat = [t for t in T if t[0] == 'satellite'][0]; pl = [t for t in T if t[0] == 'plane'][0]
-F, OM, AX, K1, EXPO = 3250., 7.2921e-5, np.array([.30, -.80, .52]), float(__import__('os').environ.get('K1', -.04)), .717
+F, OM, AX, K1, EXPO = 3250., 7.2921e-5, np.array([.05, -.12, .99] if __import__('os').environ.get('POLE') else [.30, -.80, .52]), float(__import__('os').environ.get('K1', -.04)), .717
 def at_time(x, y, t):
     """where the star that was at x,y in frame 0 (t = EXPO/2) is at time t"""
     def unproj(x, y):
@@ -100,4 +100,6 @@ for run in runs:
     cells = np.array(cells); print('  sky level %.3f DN, spread over the sky %.3f DN (%.0f %%)' % (np.median(cells), cells.std(), 100 * cells.std() / abs(np.median(cells))))
     gh = hot[(hot[:, 0] > 3) & (hot[:, 1] > 3) & (hot[:, 0] < W - 3) & (hot[:, 1] < H - 3)]; gh = gh[g[gh[:, 1].astype(int), gh[:, 0].astype(int)] == 1]
     ex = np.array([G[int(y), int(x)] - np.median(G[int(y) - 3:int(y) + 4, int(x) - 3:int(x) + 4]) for x, y, r, l in gh]); gn = 1.4826 * np.median(np.abs(ex - np.median(ex)))
+    gm = cv2.erode(g, np.ones((41, 41), 'u1')) > 0; gm[house[1] - 30:house[3] + 30, house[0] - 30:house[2] + 30] = False; yy2, xx2 = np.mgrid[0:H, 0:W]; dc = np.hypot(W - xx2, H - yy2)
+    print('  ground level by distance from the glowing corner: %.3f DN within 150 px, %.3f at 300..500, %.3f beyond 1500' % (np.median(G[gm & (dc < 150)]), np.median(G[gm & (dc > 300) & (dc < 500)]), np.median(G[gm & (dc > 1500)])))
     print('  hot pixels on the ground: %d of %d still stand out by 5 sigma' % ((ex > 5 * max(gn, pix * .5)).sum(), len(gh)))

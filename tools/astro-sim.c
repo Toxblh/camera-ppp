@@ -1,8 +1,12 @@
 /* A night sky with a known truth, fed frame by frame to the astro engine.
  *
  *   astro-sim OUT_PREFIX FRAMES [W H]      env: SEED, K1 (lens distortion, default -.04), GAIN (4), EXPOSURE (.717),
- *                                               RUNS (comma list of astro,plain,single,nearest,norej,nohot,nok1,list,allsky),
- *                                               BUMP (frame at which the tripod is knocked by 9 px), CLOUD (frame, 12 frames without stars)
+ *                                               RUNS (comma list of astro,plain,single,nearest,norej,nohot,nok1,list,allsky,nograd,
+ *                                               dark: with a dark calibration made here first),
+ *                                               POLE (1: the celestial pole near the picture centre), NOGROUND (1: sky all over),
+ *                                               GLOW (sky brightness against the suburban default; .1 is a dark site),
+ *                                               BUMP (frame from which the stars sit 9 px aside: a test of finding them again, the ground stays), CLOUD (frame, 12 frames without stars)
+ * Build: clang -O3 -ffast-math -std=gnu11 -w -o astro-sim tools/astro-sim.c src/astro.c src/darkcal.c -lm
  * Writes OUT_PREFIX-<run>.ppm, -<run>.lin (float rgb before the tone curve), OUT_PREFIX-stars.txt (x y mag r/g b/g sky),
  * OUT_PREFIX-truth.txt (what else is in the scene) and OUT_PREFIX-ground.pgm.
  *
@@ -12,6 +16,7 @@
  * current with amplifier glow in a corner, hot pixels, phase pixels, a satellite, a blinking plane, and the noise model
  * var = 0.18*gain*signal + 4.8 + 0.32*gain^2 in 10-bit units. */
 #include "../src/astro.h"
+#include "../src/darkcal.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -21,7 +26,7 @@
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
 static int W = 4208, H = 3120;
-static const double F = 3250, OMEGA = 7.2921e-5, AXIS[3] = { .30, -.80, .52 };
+static const double F = 3250, OMEGA = 7.2921e-5; static double AXIS[3] = { .30, -.80, .52 };   /* POLE=1: the pole near the picture centre */
 static double K1 = -.04, GAIN = 4, EXPO = .717;
 #define BLACK 64
 #define KS 15
@@ -33,7 +38,6 @@ typedef struct { double ray[3]; float mag, rg, bg, flux; } SimStar;
 static SimStar *stars; static int nstars;
 static float *base;      /* electrons per frame that do not move: glow, ground, dark current */
 static uint8_t *gmask;   /* 1: ground */
-static float *vig;       /* lens falloff per pixel is costly: per-pixel value from r2 */
 static uint64_t rng_s = 88172645463325252ull;
 static double rnd(void) { rng_s ^= rng_s << 13; rng_s ^= rng_s >> 7; rng_s ^= rng_s << 17; return (rng_s >> 11) * (1.0 / 9007199254740992.0); }
 
@@ -80,6 +84,7 @@ int main(int argc, char **argv)
 	if (argc < 3) { fprintf(stderr, "astro-sim OUT_PREFIX FRAMES [W H]\n"); return 1; }
 	const char *out = argv[1]; int frames = atoi(argv[2]); if (argc > 4) { W = atoi(argv[3]); H = atoi(argv[4]); }
 	if (getenv("SEED")) rng_s ^= strtoull(getenv("SEED"), 0, 10) * 0x9E3779B97F4A7C15ull; if (getenv("K1")) K1 = atof(getenv("K1")); if (getenv("GAIN")) GAIN = atof(getenv("GAIN")); if (getenv("EXPOSURE")) EXPO = atof(getenv("EXPOSURE"));
+	if (getenv("POLE")) { AXIS[0] = .05; AXIS[1] = -.12; AXIS[2] = .99; }
 	const char *runs_s = getenv("RUNS") ? getenv("RUNS") : "astro,plain,single"; int bump = getenv("BUMP") ? atoi(getenv("BUMP")) : -1, cloud = getenv("CLOUD") ? atoi(getenv("CLOUD")) : -1;
 	const double dt = EXPO + .0001; size_t n = (size_t) W * H; char name[512];
 	/* point spread: Moffat, beta 2.5, integrated over the pixel */
@@ -88,6 +93,7 @@ int main(int argc, char **argv)
 			for (int j = 0; j < KS; j++) for (int i = 0; i < KS; i++) { double v = 0; for (int sj = 0; sj < 5; sj++) for (int si = 0; si < 5; si++) { double x = i - KS / 2 + (si + .5) / 5 - ox, y = j - KS / 2 + (sj + .5) / 5 - oy; v += pow(1 + (x * x + y * y) / (al * al), -2.5); } t[j * KS + i] = v; sum += v; }
 			for (int i = 0; i < KS * KS; i++) t[i] /= sum; } }
 	/* the ground: a hill line with trees */
+	const double glow_k = getenv("GLOW") ? atof(getenv("GLOW")) : 1;
 	base = calloc(n, sizeof *base); gmask = calloc(n, 1); float *top = malloc(W * sizeof *top); FILE *truth; snprintf(name, sizeof name, "%s-truth.txt", out); truth = fopen(name, "w");
 	for (int x = 0; x < W; x++) top[x] = .76 * H + .013 * H * sin(x * 13.6 / W) + .008 * H * sin(x * 43.0 / W + 1);
 	float *hill = malloc(W * sizeof *hill); memcpy(hill, top, W * sizeof *hill);
@@ -95,17 +101,17 @@ int main(int argc, char **argv)
 	for (int x = 0; x < W; x++) top[x] += 3 * (rnd() - .5);
 	int hx0 = .55 * W, hx1 = .70 * W, hy0 = .80 * H, hy1 = .93 * H;   /* the house wall */
 	for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { size_t k = (size_t) y * W + x; int c = cfa(x, y); double v = vignette(x, y), e;
-		if (y >= top[x]) { gmask[k] = 1; double tex = 1 + .45 * sin(x / 5.3) * sin(y / 6.1) + .25 * sin(x / 17.0 + y / 23.0); e = .10 * tex;
+		if (y >= top[x] && !getenv("NOGROUND")) { gmask[k] = 1; double tex = 1 + .45 * sin(x / 5.3) * sin(y / 6.1) + .25 * sin(x / 17.0 + y / 23.0); e = .10 * tex;
 			if (x >= hx0 && x < hx1 && y >= hy0 && y < hy1) { /* lit wall: bars of 8, 6 and 4 px, tilted a little, and a dark window */
 				double u = x + .08 * y; int zone = (x - hx0) * 4 / (hx1 - hx0); double per = zone == 0 ? 8 : zone == 1 ? 6 : zone == 2 ? 4 : 0; e = 2.2; if (per > 0 && y < (hy0 + hy1) / 2) e = 2.2 * (1 + .6 * (fmod(u, per) < per / 2 ? 1 : -1)); if (zone == 3 && y > hy0 + 40 && y < hy1 - 40 && x > hx0 + (hx1 - hx0) * 7 / 8 - 60 && x < hx0 + (hx1 - hx0) * 7 / 8 + 60) e = .15; }
 			e *= c == 0 ? .80 : c == 2 ? .50 : 1.0; }
-		else { double g = .6 * (1 + 3 * exp(-(hill[x] - y) / (.13 * H))) * (1 + .35 * x / W); e = g * (c == 0 ? .75 : c == 2 ? .45 : 1.0); }
+		else { double g = .6 * glow_k * (1 + 3 * exp(-(hill[x] - y) / (.13 * H))) * (1 + .35 * x / W); e = g * (c == 0 ? .75 : c == 2 ? .45 : 1.0); }
 		e = e * v + .02 + 1.5 * exp(-hypot(W - x, H - y) / (.07 * W));   /* dark current and amplifier glow */
 		base[k] = e * EXPO; }
 	fprintf(truth, "house %d %d %d %d\nglow_e_per_s .6 horizon_gain 3\n", hx0, hy0, hx1, hy1);
 	float lamp_rgb[3] = { 2000 * EXPO * .9, 2000 * EXPO, 2000 * EXPO * .4 }; double lampx = .3 * W + .37, lampy = top[(int) (.3 * W)] + .05 * H + .21; splat(base, lampx, lampy, lamp_rgb, 0); fprintf(truth, "lamp %.2f %.2f\n", lampx, lampy);
-	int nhot = n / 5000; unsigned *hot = malloc(nhot * sizeof *hot), *list = malloc(nhot * sizeof *list); int nlist = 0;
-	for (int i = 0; i < nhot; i++) { unsigned k = (unsigned) (rnd() * n); double rate = 5 * pow(10, rnd() * 2.6); base[k] += rate * EXPO; hot[i] = k; if (i & 1) list[nlist++] = k; fprintf(truth, "hot %u %u %.1f %d\n", k % W, k / W, rate * EXPO * .18 * GAIN, i & 1); }
+	int nhot = n / 5000; unsigned *hot = malloc(nhot * sizeof *hot), *list = malloc(nhot * sizeof *list); int nlist = 0; double *hotr = malloc(nhot * sizeof *hotr);
+	for (int i = 0; i < nhot; i++) { unsigned k = (unsigned) (rnd() * n); hotr[i] = rnd() * 2.6; double rate = 5 * pow(10, hotr[i]); base[k] += rate * EXPO; hot[i] = k; if (i & 1) list[nlist++] = k; fprintf(truth, "hot %u %u %.1f %d\n", k % W, k / W, rate * EXPO * .18 * GAIN, i & 1); }
 	/* stars over a cap that covers the field and its drift */
 	double cap = 42 * M_PI / 180, frac = (1 - cos(cap)) / 2; nstars = (int) (5000 * pow(10, .5 * (9.5 - 6)) * frac); stars = malloc(nstars * sizeof *stars);
 	snprintf(name, sizeof name, "%s-stars.txt", out); FILE *sf = fopen(name, "w");
@@ -115,10 +121,18 @@ int main(int argc, char **argv)
 	fclose(sf); snprintf(name, sizeof name, "%s-ground.pgm", out); FILE *gf = fopen(name, "wb"); fprintf(gf, "P5 %d %d 1\n", W, H); fwrite(gmask, 1, n, gf); fclose(gf);
 	/* the engines */
 	float lens[3][289]; for (int c = 0; c < 3; c++) for (int i = 0; i < 289; i++) lens[c][i] = 1 / vignette((i % 17) * (W - 1) / 16.0, (i / 17) * (H - 1) / 16.0);
+	/* a dark calibration as the phone would make it: lens covered, 8 short frames and 8 of the astro exposure */
+	PppDark dark = { 0 }; unsigned *dlist = NULL; int ndlist = 0;
+	if (strstr(runs_s, "dark")) { PppDarkRun *dr = ppp_dark_begin(W, H); float *de = malloc(n * sizeof *de); uint16_t *draw = malloc(n * 2);
+		for (int set = 0; set < 2; set++) { double t = set ? EXPO : .03; for (size_t k = 0; k < n; k++) { int x = k % W, y = k / W; de[k] = (.02 + 1.5 * exp(-hypot(W - x, H - y) / (.07 * W))) * t; } for (int i = 0; i < nhot; i++) de[hot[i]] += 5 * pow(10, hotr[i]) * t;
+			for (int f = 0; f < 8; f++) { NoiseJob nj = { de, draw, (rng_s ^ (0xD1B54A32D192ED03ull * (set * 8 + f + 1))) | 1, 0, H }; noise_rows(&nj); ppp_dark_add(dr, draw, set, t, GAIN); } }
+		int e = ppp_dark_end(dr, 20, &dark); free(de); free(draw); if (e) { fprintf(stderr, "dark calibration failed: %d\n", e); return 1; }
+		dlist = malloc((dark.npix + 1) * sizeof *dlist); ndlist = ppp_dark_select(&dark, EXPO, GAIN, 20, sqrt(4.8 + .32 * GAIN * GAIN) / sqrt(frames), 5, dlist, dark.npix);
+		printf("dark calibration: %d defects, %d of them matter here; read noise %.2f, dark rate %.3f, glow in the corner %.2f\n", dark.npix, ndlist, dark.read_noise[1], dark.dark_rate, dark.glow[dark.gw * dark.gh - 1]); }
 	enum { MAXR = 8 }; Astro *eng[MAXR]; char *rname[MAXR]; int nr = 0, single[MAXR] = { 0 }; char *rs = strdup(runs_s);
 	for (char *t = strtok(rs, ","); t && nr < MAXR; t = strtok(NULL, ",")) { AstroOptions o = { 0 }; o.lens[0] = lens[0]; o.lens[1] = lens[1]; o.lens[2] = lens[2]; o.phase_pixels = 1; o.threads = getenv("THREADS") ? atoi(getenv("THREADS")) : 4;
 		if (!strcmp(t, "plain")) o.flags |= ASTRO_PLAIN; if (!strcmp(t, "single")) single[nr] = 1; if (!strcmp(t, "nearest")) o.flags |= ASTRO_G_NEAREST; if (!strcmp(t, "norej")) o.flags |= ASTRO_NO_REJECT; if (!strcmp(t, "nohot")) o.flags |= ASTRO_NO_HOT;
-		if (!strcmp(t, "nok1")) o.fit_k1 = -1; if (!strcmp(t, "list")) { o.defects = list; o.ndefects = nlist; } if (!strcmp(t, "allsky")) o.flags |= ASTRO_ALL_SKY; if (!strcmp(t, "nograd")) o.gradient = -1;
+		if (!strcmp(t, "nok1")) o.fit_k1 = -1; if (!strcmp(t, "list")) { o.defects = list; o.ndefects = nlist; } if (!strcmp(t, "allsky")) o.flags |= ASTRO_ALL_SKY; if (!strcmp(t, "dark")) { o.defects = dlist; o.ndefects = ndlist; o.glow = dark.glow; o.glow_w = dark.gw; o.glow_h = dark.gh; } if (!strcmp(t, "nograd")) o.gradient = -1;
 		rname[nr] = t; eng[nr] = astro_new(W, H, &o); if (!eng[nr]) { fprintf(stderr, "no memory\n"); return 1; } nr++; }
 	float *e = malloc(n * sizeof *e); uint16_t *raw = malloc(n * 2), *copy = malloc(n * 2);
 	/* satellite: 40 px/s across the upper sky for 8 s; plane: 6 px/s, blinking */
@@ -130,12 +144,11 @@ int main(int argc, char **argv)
 			if (!project(r, ox, oy, &x, &y) || x < -8 || y < -8 || x > W + 8 || y > H + 8) continue; float f = s->flux * EXPO, rgb[3] = { f * s->rg, f, f * s->bg }; splat(e, x, y, rgb, 1); }
 		double ts = fr * dt - sat_t0; if (ts >= 0 && ts < 8) for (double u = 0; u < EXPO; u += .25 / 40) { float f = 1e4 * pow(10, -.4 * -1.5) * .25 / 40, rgb[3] = { f * .6f, f, f * .7f }; splat(e, .2 * W + 34.6 * (ts + u), .15 * H + 20.0 * (ts + u), rgb, 1); }
 		double tp = fr * dt - pl_t0; if (tp >= 0 && tp < 40) for (double u = 0; u < EXPO; u += .25 / 6) { float f = 1e4 * pow(10, -.4 * 1.0) * .25 / 6 * (fr % 3 == 0 ? 5 : 1), rgb[3] = { f * .9f, f * .7f, f * .5f }; splat(e, .7 * W - 5.2 * (tp + u), .1 * H + 3.0 * (tp + u), rgb, 1); }
-		if (bump >= 0 && fr >= bump) { /* the ground moves with the camera: shift the still part */ }
 		enum { NT = 8 }; pthread_t th[NT]; NoiseJob nj[NT]; for (int k = 0; k < NT; k++) { nj[k] = (NoiseJob) { e, raw, (rng_s ^ (0x9E3779B97F4A7C15ull * (fr * NT + k + 1))) | 1, (H / NT * k) & ~1, k == NT - 1 ? H : (H / NT * (k + 1)) & ~1 }; pthread_create(&th[k], NULL, noise_rows, &nj[k]); } for (int k = 0; k < NT; k++) pthread_join(th[k], NULL);
 		if (fr == 0 && getenv("DUMP")) { snprintf(name, sizeof name, "%s-frame0.raw", out); FILE *o = fopen(name, "wb"); fwrite(raw, 2, n, o); fclose(o); }
 		for (int k = 0; k < nr; k++) { if (single[k] && fr) continue; memcpy(copy, raw, n * 2); astro_add(eng[k], copy, EXPO, GAIN); }
 		if (fr % 20 == 0 || fr == frames - 1) for (int k = 0; k < nr; k++) { if (single[k]) continue; AstroStatus s; astro_status(eng[k], &s);
-			printf("frame %3d %-8s aligned %3d stars %3d matched %3d rms %.2f px drift %5.1f px k1 %+.4f sky %.2f hot %d rejected %ld  %.0f ms (mean %.0f)\n", fr, rname[k], s.aligned, s.stars, s.matched, s.rms, s.drift, s.k1, s.sky_part, s.hot, s.rejected, s.ms_last, s.ms_mean); fflush(stdout); }
+			printf("frame %3d %-8s aligned %3d stars %3d matched %3d rms %.2f px drift %5.1f px turn %.3f k1 %+.4f sky %.2f hot %d rejected %ld  %.0f ms (mean %.0f)\n", fr, rname[k], s.aligned, s.stars, s.matched, s.rms, s.drift, s.turn, s.k1, s.sky_part, s.hot, s.rejected, s.ms_last, s.ms_mean); fflush(stdout); }
 	}
 	uint8_t *rgb = malloc(n * 3); float *lin = getenv("NOLIN") ? NULL : malloc(n * 3 * sizeof *lin);
 	for (int k = 0; k < nr; k++) {
