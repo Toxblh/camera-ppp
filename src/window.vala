@@ -470,6 +470,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	}
 
 	private void fail (string text) {
+		warning ("camera: %s", text);
 		problem.description = text;
 		stack.visible_child_name = "problem";
 		shutter.sensitive = false;

@@ -387,7 +387,7 @@ static const char *FSRC = "#version 300 es\nprecision highp float;in vec2 p;out 
 	/* vibrance for the screen only: pale colours gain, vivid ones hardly */
 	"float y=dot(c,vec3(.2126,.7152,.0722)),t=(max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b)))/(max(c.r,max(c.g,c.b))+1e-3);c=max(mix(vec3(y),c,1.+.28*(1.-t)*smoothstep(0.,.25,t)+.06),0.);c=pow(c,vec3(1./2.2));"
 	/* running average against shimmering noise; whatever really changed is taken at once */
-	"vec3 b=texelFetch(before,ivec2(gl_FragCoord.xy),0).rgb,e=abs(c-b);float z=max(fresh,smoothstep(.10,.28,max(e.r,max(e.g,e.b))));o=vec4(mix(b,c,z),1.);}";
+	"vec3 old=texelFetch(before,ivec2(gl_FragCoord.xy),0).rgb,dif=abs(c-old);float take=max(fresh,smoothstep(.10,.28,max(dif.r,max(dif.g,dif.b))));o=vec4(mix(old,c,take),1.);}";
 guint ppp_program_gl(const char *vs, const char *fs, GError **error)
 {
 	GLuint p = glCreateProgram(); GLint ok; char log[512] = "";
