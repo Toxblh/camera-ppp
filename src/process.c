@@ -36,7 +36,15 @@
 #define PPP_CROP 16
 #define BLACK 4.f
 #define BLACK10 16.f
-#define NOISE_A .045f           /* shot noise: var = A*gain*signal + B(gain), in DN */
+/* Single-sample variance in legacy DN, before shading and white balance.
+ * The public coefficient is the one for current native captures. */
+#define NOISE_A .045f
+static inline void noise_params(float gain, int wide, float *shot, float *read)
+{
+	(void)wide;
+	*shot = NOISE_A*gain;
+	*read = .3f + .015f*gain*gain;
+}
 #define SHADE CAL_FRONT_SHADE
 #define MATRIX CAL_FRONT_M
 #define MATRIX_DAY CAL_FRONT_M
@@ -55,7 +63,13 @@
 /* The phase vs ordinary green fit crosses unity at 64.39. The old
  * byte stream lost ~1.5 codes to truncation before black subtraction. */
 #define BLACK10 64.4f
-#define NOISE_A .045f
+#define NOISE_A .172f
+static inline void noise_params(float gain, int wide, float *shot, float *read)
+{
+	/* The older, digitally amplified byte recordings have a higher floor. */
+	*shot = (wide ? NOISE_A : .170f)*gain;
+	*read = wide ? .04f + .105f*gain*gain : .2f*gain*gain;
+}
 #define SHADE CAL_SHADE
 #define MATRIX CAL_M
 #define MATRIX_DAY CAL_DAY
@@ -246,7 +260,7 @@ typedef struct { float lens[3][17][W]; } Rows;
 typedef struct { uint16_t *l[5]; int w[5], h[5]; } Pyr;
 typedef struct {
 	atomic_int failed;
-	int n, ref, wide; uint8_t **raw; float gain, black; Pyr pyr[MAXN];
+	int n, ref, wide; uint8_t **raw; float shot, read, black; Pyr pyr[MAXN];
 	float fu[MAXN][TY][TX], fv[MAXN][TY][TX];   /* flow, half-size pixels */
 	float (*trust)[BY][BX]; float shake[MAXN], drop[MAXN], sharp[MAXN];
 	float wb[3], m[9]; Rows *rows;
@@ -330,7 +344,7 @@ static void prep(int i, void *p)
 		if (!P->l[l]) { j->failed = 1; return; }
 		w /= 2; h /= 2;
 	}
-	int tol = CLAMP((int)(5*sqrtf(NOISE_A*j->gain*20 + .3f + .02f*j->gain*j->gain)),8,60);
+	int tol = CLAMP((int)(5*sqrtf(j->shot*20+j->read)),8,60);
 	if (wide) prepare_raw(r,1,tol*4,P->l[0]); else prepare_raw(r,0,tol,P->l[0]);
 	for (int l = 1; l < 5; l++) { int pw = P->w[l - 1]; for (int y = 0; y < P->h[l]; y++) { const uint16_t *a = P->l[l-1] + (size_t) 2 * y * pw, *b = a + pw; uint16_t *o = P->l[l] + (size_t) y * P->w[l]; for (int x = 0; x < P->w[l]; x++) o[x] = (a[2*x] + a[2*x+1] + b[2*x] + b[2*x+1] + 2) >> 2; } }
 }
@@ -502,7 +516,7 @@ static void trust(int i, void *p)
 			T[b][a] = 1;
 			/* Broaden the spatial kernel only at low signal-to-noise ratios. */
 			float mean = MAX(j->pyr[i].l[3][b*BX+a]*.25f-j->black,0.f);
-			float var = NOISE_A*j->gain*mean+.3f+.02f*j->gain*j->gain;
+			float var = j->shot*mean+j->read;
 			j->width[b][a] = 3.f-1.5f*var/(var+.06f*mean*mean);
 		}
 		return;
@@ -515,7 +529,7 @@ static void trust(int i, void *p)
 		int sad = 0, sd = 0, sa = 0;
 		for (int yy = 0; yy < 8; yy++) { const uint16_t *q = A + (size_t) (y + yy) * GW + x, *r = B + (size_t) (y + yy + vi) * GW + x + ui;
 			for (int xx = 0; xx < 8; xx++) { int c = ((16 - fy) * ((16 - fx) * r[xx] + fx * r[xx + 1]) + fy * ((16 - fx) * r[xx + GW] + fx * r[xx + GW + 1]) + 16) >> 5, e = q[xx] * 8, d = c - e; sad += abs(d); sd += d; sa += e; } }
-		float mean = sa / 2048.f, sig = sqrtf((NOISE_A * j->gain * MAX(mean - j->black, 0.f) + .3f + .02f * j->gain * j->gain) * (.25f * .141f + .25f * .11f)); /* after averaging the CFA cell and the binomial */
+		float mean = sa / 2048.f, sig = sqrtf((j->shot*MAX(mean-j->black,0.f)+j->read) * (.25f * .141f + .25f * .11f)); /* after averaging the CFA cell and the binomial */
 		float m1 = sad / 2048.f / (1.13f * sig + .012f * mean + .25f), m2 = fabsf(sd / 2048.f) / (.5f * sig + .012f * mean + .25f);
 		float color[4], diff = 0;
 		int sx = (x+lrintf(u))*2, sy = (y+lrintf(v))*2;
@@ -709,7 +723,7 @@ static void reconstruct(int t, void *p)
 			}
 			for (int x = 0; x < w; x++) {
 				float l = avg[0][x], u = avg[1][x], v = avg[2][x];
-				float noise = (NOISE_A*j->gain*MAX(l,0.f)+.3f+.02f*j->gain*j->gain) * j->power[(y-1)/BLK][(x0+x)/BLK];
+				float noise = (j->shot*MAX(l,0.f)+j->read) * j->power[(y-1)/BLK][(x0+x)/BLK];
 				float vl = MAX(avg[3][x]-l*l-.7f*noise,0.f), vc = MAX(avg[4][x]-u*u-v*v-8*noise,0.f);
 				float kl = 1.27f*vl/(vl+noise), kc = vc/(vc+8*noise);
 				l += kl*(b[0][x+1]-l); u += kc*(b[1][x+1]-u); v += kc*(b[2][x+1]-v);
@@ -793,7 +807,7 @@ static void chroma(const Job *j, float *C[3], const float *X, int w, int h,
 	float *strength = E, *guard = E+hn, *detail = E+2*hn, *energy = E+3*hn;
 	float *g = Y, *mg = g+hn, *ig = mg+hn, *cc = ig+hn;
 	float *mc = B, *cov = mc+hn, *a = cov+hn, *b = a+hn;
-	float unit = j->norm*SCALE, read = (.3f+.02f*j->gain*j->gain)*unit*unit;
+	float unit = j->norm*SCALE, read = j->read*unit*unit;
 	for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) {
 		const float *q = X + 2*y*w + 2*x;
 		g[y*hw+x] = .25f*(q[0]+q[1]+q[w]+q[w+1]);
@@ -895,7 +909,7 @@ static void finish_strip(int s, void *p)
 	MARK(0);
 	/* Estimate the variance of structure above the noise floor, then
 	 * average overlapping local fits to avoid printing a box around edges. */
-	float model = NOISE_A*j->gain*j->norm*SCALE;
+	float model = j->shot*j->norm*SCALE;
 	float n2 = MAX(MIN(j->noise*j->noise,model/j->n),1e-9f);
 	int radius = 3;
 	box_small(Y,A,w,h,radius,T);
@@ -992,7 +1006,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 	if (!j) return -1;
 	atomic_init(&j->failed,0);
 	j->n = n; j->wide = shot->bits == 10; j->black = j->wide ? BLACK10*.25f : BLACK;
-	j->raw = frames; j->gain = shot->gain; j->ev = exp2f(shot->ev); j->fine = shot->superres == 2; j->rgb = rgb; j->trust = malloc(sizeof *j->trust * n);
+	j->raw = frames; noise_params(shot->gain,j->wide,&j->shot,&j->read); j->ev = exp2f(shot->ev); j->fine = shot->superres == 2; j->rgb = rgb; j->trust = malloc(sizeof *j->trust * n);
 	if (!j->trust) goto done;
 	for (int i = 0; i <= 4096; i++) { float v = i / 4095.f; v = MIN(v * v, 1.f); g_srgb[i] = (v <= .0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - .055f) * 255 + .5f; }
 	par(n, prep, j);

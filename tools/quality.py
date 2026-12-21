@@ -32,7 +32,7 @@ import cv2
 import numpy as np
 
 BASE = '1dd5025765f39258f449aea412b74d38b0b49cb3'
-FIRST = '0916cd9ac68d659ec938e4b5eb6b1935c286baed'
+ROUND2 = 'cc65498231118727ee520d5b299f41ccc8cc4ca4'
 PD = [(0, 9), (0, 25), (13, 2), (13, 18), (16, 1), (16, 17), (29, 10), (29, 26)]
 CFA = [(0, 0, 0), (0, 1, 1), (1, 0, 1), (1, 1, 2)]
 WB = (.59035, .70155)
@@ -93,6 +93,12 @@ def build(root, name, shape, rev=None, scalar=False):
     header = source('h')
     (path / 'process.h').write_text(header)
     s = source('c').replace('#define W 4208', f'#define W {shape[1]}').replace('#define H 3120', f'#define H {shape[0]}')
+    if not rev:
+        s += """
+void sensor_noise(float gain, int bits, float *params) {
+    noise_params(gain, bits==10, params, params+1);
+}
+"""
     if not rev and args.wiener:
         a = s.index('static int merge(')
         s = s[:a] + r'''
@@ -149,7 +155,7 @@ def run(lib, raw, gain, wb, bad, timed=False, alternate=False):
         @ct.CFUNCTYPE(None,ct.POINTER(ct.c_float))
         def merge(uv):
             f = np.ctypeslib.as_array(uv, shape=(len(frames),h//16,w//16,2))
-            result = wiener(frames,f,gain)
+            result = wiener(frames,f,coefficients(lib,gain,8))
             for c in range(3):
                 plane = np.ascontiguousarray(result[:,:,c])
                 lib.put_channel(c,ptr(plane))
@@ -179,7 +185,14 @@ def mosaic(image):
     return out
 
 
-def synthetic(lens, gain, seed, n, rolling):
+def coefficients(lib, gain, bits):
+    # Use the engine calibration for both the generator and Wiener comparison.
+    params = np.empty(2,'f')
+    lib.sensor_noise(ct.c_float(gain),bits,ptr(params))
+    return params
+
+
+def synthetic(lens, params, seed, n, rolling):
     rng = np.random.default_rng(seed)
     h, w = lens.shape[:2]
     y, x = np.mgrid[:h, :w].astype('f')
@@ -195,6 +208,8 @@ def synthetic(lens, gain, seed, n, rolling):
         cv2.line(img, (a, b), (a+int(rng.integers(-100,100)), b+70), color, int(rng.integers(1, 13)))
     img[90:205, 80:480] = (80+60*np.sin(.003*x[90:205,80:480]**2))[:, :, None]
     img[230:335, 70:425] = 8
+    # An isolated neutral step with room on either side to measure ringing.
+    img[230:335,320:425] = 85
     label = np.zeros((h,w),'u1')
     cv2.putText(label, 'Pine 258', (500, 285), cv2.FONT_HERSHEY_SIMPLEX, 2.8, 255, 6)
     img[label != 0] = (173, 182, 159)
@@ -230,12 +245,13 @@ def synthetic(lens, gain, seed, n, rolling):
         a = mosaic(scene/lens)
         for row, col in PD:
             a[row::32,col::32] *= .5
-        a += rng.standard_normal((h,w), dtype='f') * np.sqrt(.045*gain*a + .3 + .02*gain**2)
-        frames.append(a + 15.7)
+        z = rng.standard_normal((h,w), dtype='f')
+        frames.append([a + z*np.sqrt(shot*a + read) for shot,read in params])
     hot = rng.choice(w*h, w*h//900, replace=False)
     for f in frames:
-        f.flat[hot] = 255
-    return np.stack(frames), truth, motion, np.sort(hot[::2]).astype('u4')
+        for plane in f:
+            plane.flat[hot] = 255
+    return np.stack(frames,axis=1), truth, motion, np.sort(hot[::2]).astype('u4')
 
 
 def scores(a, b, peak):
@@ -274,6 +290,19 @@ def edge_transfer(rgb, truth):
     return result
 
 
+def step_metrics(rgb,display):
+    lab = cv2.cvtColor(rgb.astype('f')/255,cv2.COLOR_RGB2LAB)
+    flat = lab[202:263,48:222].std(axis=(0,1))
+    clean = cv2.cvtColor(display.astype('f')/255,cv2.COLOR_RGB2LAB)
+    # Subtract the clean profile, then compare the shoulders to the
+    # plateaus. Average along the edge so random grain is not a halo.
+    e = (lab-clean)[202:263,:,0].mean(axis=0)
+    x = 320-48
+    dark = e[x-18:x-12].mean()-e[x-7:x-2].mean()
+    light = e[x+2:x+7].mean()-e[x+12:x+18].mean()
+    return flat, max(dark,light,0.)
+
+
 def evaluate(tag, linear, rgb, truth, display, motion):
     crop = np.s_[48:-48,48:-48]
     ghost = np.abs(linear[motion]-truth[motion]).mean()
@@ -285,11 +314,15 @@ def evaluate(tag, linear, rgb, truth, display, motion):
     clip = np.abs(linear[crop][highlights]-truth[crop][highlights]).mean() if highlights.any() else 0
     gd = bands(rgb[:,:,1].astype('f'),display[:,:,1].astype('f'))
     detail = bands(linear[crop][:,:,1], truth[crop][:,:,1])
+    suffix = ''
+    if not args.zoom:
+        flat,halo = step_metrics(rgb,display)
+        suffix = ' flat Lab %.3f %.3f %.3f halo %.3f' % (*flat,halo)
     print(f'{tag:18} linear %5.2f %.4f  display %5.2f %.4f  ghost %.3f DN  G bands %.3f %.3f %.3f display %.3f %.3f %.3f shadow %.3f below220 %.2f highlights %.2f Lab edge transfer L %.3f ab %.3f' %
-          (*scores(linear[crop], truth[crop], 239), *scores(rgb,display,255), ghost, *detail, *gd, neutral, unclip, clip, *edge_transfer(rgb,display)), flush=True)
+          (*scores(linear[crop], truth[crop], 239), *scores(rgb,display,255), ghost, *detail, *gd, neutral, unclip, clip, *edge_transfer(rgb,display)) + suffix, flush=True)
 
 
-def wiener(frames, flow, gain):
+def wiener(frames, flow, params):
     """HDR+ style temporal shrinkage on 50%-overlapping 16x16 CFA tiles.
 
     Same repaired samples and fitted motion as the kernel merge. Align each
@@ -312,7 +345,7 @@ def wiener(frames, flow, gain):
             for x in (0,8):
                 hh, ww = (h//2-y)//t, (w//2-x)//t
                 src = aligned[:,y:y+hh*t,x:x+ww*t].reshape(n,hh,t,ww,t).transpose(0,1,3,2,4)
-                var = .045*gain*np.maximum(src[0].mean(axis=(2,3)),0)+.3+.02*gain**2
+                var = params[0]*np.maximum(src[0].mean(axis=(2,3)),0)+params[1]
                 power = (8*var)[:,:,None,None]
                 delta = np.fft.rfft2(src[1:]-src[0],norm='ortho')
                 correction = (delta*power/(abs(delta)**2+power)).sum(axis=0)/n
@@ -329,7 +362,7 @@ def wiener(frames, flow, gain):
 def synth(root, args):
     shape = 800,1056
     old, new = build(root,'old',shape,BASE), build(root,'new',shape)
-    first = build(root,'first',shape,FIRST)
+    r2 = build(root,'r2',shape,ROUND2)
     lens = calibration(old,shape,WB)
     if args.check:
         scalar = build(root,'scalar',shape,scalar=True)
@@ -341,8 +374,10 @@ def synth(root, args):
             levels.append(float(linear[400,528,1]))
         print('10-bit green response to codes 256..259 in DN',levels)
         assert np.all(np.diff(levels)>.20)
-    for seed, gain in [(17,1), (43,4), (81,8)]:
-        frames, truth, motion, bad = synthetic(lens,gain,seed,args.frames,args.rolling)
+    for gain in args.gains:
+        seed = {1:17,4:43,8:81}.get(gain, 91+int(gain*4))
+        params = [coefficients(new,gain,b) for b in (8,10)]
+        frames, truth, motion, bad = synthetic(lens,params,seed,args.frames,args.rolling)
         if args.zoom:
             h, w = shape
             y, x = np.mgrid[:h,:w].astype('f')
@@ -351,10 +386,12 @@ def synth(root, args):
             truth = cv2.remap(truth,x,y,cv2.INTER_CUBIC)
             motion = cv2.remap(motion.astype('u1'),x,y,cv2.INTER_NEAREST).astype(bool)
         display = np.empty((shape[0]-96,shape[1]-96,3),'u1')
-        for bits, lib, name in [(8,old,'base'), (8,first,'first'), (8,new,'new'), (10,new,'new')]:
-            scale = 1 << (bits-8)
-            # The 8-bit archive was truncated after the sensor pedestal.
-            raw = np.rint(frames*scale + (64.4-4*15.7 if bits==10 else 0)).clip(0,2**bits-1).astype('u1' if bits==8 else 'u2')
+        for bits, lib, name in [(8,old,'base'), (8,r2,'r2'), (8,new,'new'),
+                                (10,r2,'r2'), (10,new,'new')]:
+            if bits == 10:
+                raw = np.rint(4*frames[1]+64.4).clip(0,1023).astype('u2')
+            else:
+                raw = np.rint(frames[0]+15.7).clip(0,255).astype('u1')
             linear, rgb, _, _ = run(lib, raw,gain,WB,bad)
             if args.check and lib is new:
                 ref, disp, _, _ = run(scalar,raw,gain,WB,bad)
@@ -362,16 +399,18 @@ def synth(root, args):
                 np.testing.assert_allclose(rgb,disp,rtol=0,atol=1)
             if lib is old:
                 old.render(ptr(truth),ptr(display),*map(ct.c_float,WB))
-            evaluate(f'{name} {bits}b gain {gain}',linear,rgb,truth,display,motion)
+            evaluate(f'{name} {bits}b gain {gain:g}',linear,rgb,truth,display,motion)
             if args.wiener and lib is new and bits==8:
                 lin, out, _, _ = run(lib,raw,gain,WB,bad,alternate=True)
-                evaluate(f'Wiener 8b gain {gain}',lin,out,truth,display,motion)
+                evaluate(f'Wiener 8b gain {gain:g}',lin,out,truth,display,motion)
 
 
-def average(raw, bad):
+def average(raw, bad, ids):
     """Independent registration on quarter-size images, Lanczos on each CFA lattice."""
     h, w = raw[0].shape
     result = np.zeros((h,w),'f')
+    held = np.zeros_like(result)
+    assert 0 in ids
     for i, frame in enumerate(raw):
         a = frame.copy()
         for row, col in PD:
@@ -389,9 +428,54 @@ def average(raw, bad):
             mat = m.copy()
             off = np.array([x,y]) - 1.5
             mat[:,2] = (4*m[:,2]+m[:,:2] @ off-off)/2
-            result[y::2,x::2] += cv2.warpAffine(a[y::2,x::2].astype('f'),mat,(w//2,h//2),
-                                                 flags=cv2.INTER_LANCZOS4|cv2.WARP_INVERSE_MAP)
-    return result/len(raw)-15.7
+            plane = cv2.warpAffine(a[y::2,x::2].astype('f'),mat,(w//2,h//2),
+                                   flags=cv2.INTER_LANCZOS4|cv2.WARP_INVERSE_MAP)
+            result[y::2,x::2] += plane
+            if i not in ids:
+                held[y::2,x::2] += plane
+    return result/len(raw)-15.7, held/(len(raw)-len(ids))-15.7
+
+
+def lightness(rgb):
+    return cv2.cvtColor(rgb.astype('f')/255,cv2.COLOR_RGB2LAB)[:,:,0].copy()
+
+
+def reference_l(old, raw, lens, wb):
+    # Bilinear interpolation on the registered CFA, then the same clean
+    # rendering path as the synthetic truth. Keep grain out of the metric
+    # by also measuring against a disjoint average (no shared frames).
+    h,w = raw.shape
+    rgb = np.zeros((h,w,3),'f')
+    for y,x,c in CFA:
+        rgb[y::2,x::2,c] = (raw*lens)[y::2,x::2]
+    k = np.array([.5,1,.5],'f')
+    for c in (0,2):
+        rgb[:,:,c] = cv2.sepFilter2D(rgb[:,:,c],-1,k,k)
+    rgb[:,:,1] = cv2.filter2D(rgb[:,:,1],-1,np.array([[0,.25,0],[.25,1,.25],[0,.25,0]],'f'))
+    np.maximum(rgb,0,out=rgb)
+    display = np.empty((h-96,w-96,3),'u1')
+    old.render(ptr(rgb),ptr(display),*map(ct.c_float,wb))
+    return lightness(display)
+
+
+def spectra(images):
+    """Band transfer and correlation. Pool cross power over windowed tiles."""
+    t = 256
+    win = np.outer(np.hanning(t),np.hanning(t)).astype('f')
+    f = np.hypot(np.fft.fftfreq(t)[:,None],np.fft.fftfreq(t))
+    masks = np.stack([(f>=lo)&(f<hi) for lo,hi in ((.04,.12),(.12,.24),(.24,.40))])
+    power = np.zeros((len(images),len(images),t,t),'d')
+    h,w = images[0].shape
+    for y in range(80,h-80-t+1,t):
+        for x in range(80,w-80-t+1,t):
+            tiles = [a[y:y+t,x:x+t] for a in images]
+            z = [cv2.dft((a-a.mean())*win,flags=cv2.DFT_COMPLEX_OUTPUT) for a in tiles]
+            for i in range(len(z)):
+                for j in range(i+1):
+                    power[i,j] += z[i][:,:,0]*z[j][:,:,0]+z[i][:,:,1]*z[j][:,:,1]
+    sums = np.stack([power[:,:,m].sum(axis=-1) for m in masks],axis=-1)
+    for i in range(2,len(images)):
+        yield [(sums[i,j]/sums[j,j],sums[i,j]/np.sqrt(sums[i,i]*sums[j,j])) for j in range(2)]
 
 
 def black_from_phase(frames):
@@ -432,7 +516,11 @@ def display_metrics(name, rgb):
     h,w = np.array(lab.shape[:2])//90-2
     blocks = hp[90:(h+1)*90,90:(w+1)*90].reshape(h,90,w,90,3)
     noise = np.percentile(blocks.std(axis=(1,3)),15,axis=(0,1))
-    print('flat Lab',noise.round(3),end=' ')
+    l = lab[:,:,0]
+    fine = l - cv2.GaussianBlur(l,(0,0),1.5)
+    fine = fine[90:(h+1)*90,90:(w+1)*90].reshape(h,90,w,90)
+    texture = np.percentile(fine.std(axis=(1,3)),95)
+    print('flat Lab',noise.round(3),f'fine L p95 {texture:.3f}',end=' ')
     tint = 0.
     counts = []
     if name == 'hand10':
@@ -455,7 +543,7 @@ def display_test(root,args):
     """Match develop.c's automatic reference and WB, no dark list."""
     shape = (3120,4208)
     libs = {k:build(root,k+'display',shape,rev)
-            for k,rev in [('base',BASE),('first',FIRST),('new',None)]}
+            for k,rev in [('base',BASE),('r2',ROUND2),('new',None)]}
     for name,ids in [('s2',range(8)), ('moved',[4,5,6,7,8,9,12,13]), ('hand10',range(8,16))]:
         if name=='hand10':
             path = args.display/name
@@ -490,23 +578,30 @@ def display_test(root,args):
 
 def real(root,args):
     shape, wb = (3120,4208), (.82,.38)
-    libs = {k:build(root,k+'full',shape,rev) for k,rev in [('base',BASE),('first',FIRST),('new',None)]}
+    libs = {k:build(root,k+'full',shape,rev) for k,rev in [('base',BASE),('r2',ROUND2),('new',None)]}
     bad = np.fromfile(args.dark,'u4') if args.dark else np.array([],'u4')
     assert np.all(bad < np.prod(shape))
     lens = mosaic(calibration(libs['base'],shape,wb))
     for name in ('s2','moved'):
         raw = [np.fromfile(p,'u1').reshape(shape) for p in sorted((args.real/name).glob('00-*.raw'))]
         assert len(raw)==24
-        truth = average(raw,bad)
         # Sample all six focus groups in moved. Hold out 128 pixels at
         # the borders so every frame covers the test region.
-        burst = [raw[i] for i in (range(8) if name=='s2' else (0,3,6,9,12,15,18,21))]
+        ids = range(8) if name=='s2' else (0,3,6,9,12,15,18,21)
+        burst = [raw[i] for i in ids]
+        truth,held = average(raw,bad,ids)
+        images = []
         crop = np.s_[128:-128,128:-128]
         for k,lib in libs.items():
-            linear,_,_,used = run(lib,burst,4,wb,bad)
+            linear,rgb,_,used = run(lib,burst,4,wb,bad)
+            images.append(lightness(rgb))
             pred = mosaic(linear) / lens
             print(f'{name} {k} used {used} CFA vs 24: %.3f dB %.5f SSIM' %
                   scores(pred[crop],truth[crop],239), flush=True)
+        refs = [reference_l(libs['base'],a,lens,wb) for a in (truth,held)]
+        for k,metrics in zip(libs,spectra(refs+images)):
+            for n,(transfer,corr) in zip([24,16],metrics):
+                print(name,k,'L cross vs',n,transfer.round(3),'correlation',corr.round(3),flush=True)
         # Timing only. These archives have no extra precision.
         wide = [a.astype('u2')*4 for a in burst]
         times = {k:[] for k in [*libs, 'new10-expanded']}
@@ -521,6 +616,7 @@ def real(root,args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--frames', type=int, choices=range(1,33), default=8)
+    parser.add_argument('--gains', type=float, nargs='+', default=[.25,.5,1,4,8,16])
     parser.add_argument('--isoluma', action='store_true')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--zoom', action='store_true')
@@ -533,6 +629,8 @@ if __name__ == '__main__':
     parser.add_argument('--repeat', type=int, default=3)
     parser.add_argument('--skip-synth', action='store_true')
     args = parser.parse_args()
+    if any(not .25<=g<=16 for g in args.gains):
+        parser.error('--gains must be in [0.25,16]')
     if args.repeat < 1:
         parser.error('--repeat must be positive')
     if args.zoom and (args.wiener or args.real or args.display):
