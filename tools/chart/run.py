@@ -19,6 +19,6 @@ if __name__=='__main__':
     rng=np.random.default_rng(5); L+=[('mix',tuple(np.round(rng.uniform(.08,1,3),3))) for _ in range(24)]+[('black',(0,0,0)),('white',(1,1,1))]
     ssh('rm -f /tmp/ppp-cells; touch /tmp/ppp-cells; ~/git/camera-ppp/tools/run.sh'); time.sleep(7); W=[]
     for n,(k,c) in enumerate(L): show(bg=c,kind='flat'); t0=time.time()+.9; time.sleep(2.6); W.append((t0,time.time())); print(f'\r{n+1}/{len(L)} {k}   ',end='',flush=True)
-    show(kind='aim',msg='Готово'); raw=ssh('cat /tmp/ppp-cells; rm -f /tmp/ppp-cells'); D=np.frombuffer(raw[:len(raw)//T.itemsize*T.itemsize],T); t=D['t']/1e6-off; R=[]; ok=[]
+    show(kind='aim',msg='Готово'); raw=ssh('cat /tmp/ppp-cells; rm -f /tmp/ppp-cells; ~/git/camera-ppp/tools/quit.sh'); D=np.frombuffer(raw[:len(raw)//T.itemsize*T.itemsize],T); t=D['t']/1e6-off; R=[]; ok=[]
     for (a,b) in W: s=D[(t>a)&(t<b)&(D['settle']==0)]; ok.append(len(s)); R.append((s['c']/(s['us']*s['gain'])[:,None,None,None]).mean(0)*1e5 if len(s) else np.full((48,64,3),np.nan)); 
     np.savez(sys.argv[1],kind=[k for k,_ in L],rgb=[c for _,c in L],cells=R,n=ok,top=[float(D['c'].max())]); print('\nframes per colour',min(ok),max(ok))

@@ -7,4 +7,4 @@ journalctl --user --since "@$S" --no-pager -o cat | grep -iE "shot:|refused|SEGV
 # the case that used to crash: camera released because the screen is dark, then a mode change and closing
 tools/run.sh; sleep 4; gdbus call --session -d org.gnome.Mutter.DisplayConfig -o /org/gnome/Mutter/DisplayConfig -m org.freedesktop.DBus.Properties.Set org.gnome.Mutter.DisplayConfig PowerSaveMode '<int32 3>' >/dev/null 2>&1; sleep 4; $A mode 0; sleep 1; $A flip; sleep 1; $A mode 1; sleep 1; $A flip
 gdbus call --session -d ru.toxblh.CameraPPP -o /ru/toxblh/CameraPPP -m org.gtk.Actions.Activate quit '[]' '{}' >/dev/null && echo "dark: closed cleanly"; tools/wake.sh; sleep 2; pgrep -x camera-ppp && echo "still running"
-journalctl --user --since "@$S" --no-pager -o cat | grep -E "SEGV|Failed with"; tools/run.sh
+journalctl --user --since "@$S" --no-pager -o cat | grep -E "SEGV|Failed with"; tools/quit.sh
