@@ -19,6 +19,8 @@ typedef struct {
 	double shake;           /* largest frame-to-reference shift, sensor pixels */
 	double ms_align, ms_merge, ms_finish, ms_total;
 	double wb_r, wb_b;
+	/* HDR gain map, 8 bits, 0..gain_max stops, to be freed by the caller; NULL when nothing in the scene is brighter than white */
+	uint8_t *gain; int gain_w, gain_h; float gain_max;
 } PppReport;
 
 /* One per sensor. process.c is compiled for each of them, so sizes stay constants inside. */

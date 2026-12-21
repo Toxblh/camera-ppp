@@ -1,5 +1,6 @@
 #include "camera-private.h"
 #include "astro.h"
+#include "ultrahdr.h"
 #include "calib.h"
 #include <jpeglib.h>
 #ifdef __ARM_NEON
@@ -287,17 +288,25 @@ static GByteArray *exif(const Shot *s)
 	put(a, 5, 2); entry(a, 0x829a, 5, 1, SDATA); entry(a, 0x829d, 5, 1, SDATA + 8); entry(a, 0x8827, 3, 1, MIN(65535, lrint(s->gain * 100))); entry(a, 0x9003, 2, 20, SDATA + 24); entry(a, 0x920a, 5, 1, SDATA + 16); put(a, 0, 4);
 	put(a, lrint(s->us), 4); put(a, 1000000, 4); put(a, s->m->fnumber, 4); put(a, 10, 4); put(a, s->m->focal, 4); put(a, 100, 4); g_byte_array_append(a, (guint8 *) d, 20); return a;
 }
-static gboolean write_jpeg(const Shot *s, const guint8 *rgb)
+/* one JPEG in memory: channels 3 (colour, full detail, with the photo's data) or 1 */
+static guint8 *pack_jpeg(const Shot *s, const guint8 *px, int channels, size_t line, int w, int h, int quality, unsigned long *size)
 {
-	g_autofree char *tmp = g_strconcat(s->path, ".part", NULL); FILE *f = fopen(tmp, "wb"); if (!f) return FALSE;
-	struct jpeg_compress_struct c; struct jpeg_error_mgr e; c.err = jpeg_std_error(&e); jpeg_create_compress(&c); jpeg_stdio_dest(&c, f);
-	const int PPP_OUT_W = s->m->eng->out_w, PPP_OUT_H = s->m->eng->out_h;
-	const double cut = s->zoom >= 1.95 ? s->zoom / 2 : s->zoom; /* the fine grid already covers the middle half */
-	int w = (int) (PPP_OUT_W / cut) & ~7, h = (int) (PPP_OUT_H / cut) & ~7, x0 = (PPP_OUT_W - w) / 2, y0 = (PPP_OUT_H - h) / 2;
-	c.image_width = w; c.image_height = h; c.input_components = 3; c.in_color_space = JCS_RGB; jpeg_set_defaults(&c); jpeg_set_quality(&c, 93, TRUE); c.comp_info[0].h_samp_factor = c.comp_info[0].v_samp_factor = 1; jpeg_start_compress(&c, TRUE);
-	GByteArray *x = exif(s); jpeg_write_marker(&c, JPEG_APP0 + 1, x->data, x->len); g_byte_array_unref(x);
-	while (c.next_scanline < c.image_height) { JSAMPROW r = (JSAMPROW) rgb + ((size_t) (y0 + c.next_scanline) * PPP_OUT_W + x0) * 3; jpeg_write_scanlines(&c, &r, 1); }
-	jpeg_finish_compress(&c); jpeg_destroy_compress(&c); gboolean ok = !ferror(f); ok = fclose(f) == 0 && ok; return ok && rename(tmp, s->path) == 0;
+	struct jpeg_compress_struct c; struct jpeg_error_mgr e; guint8 *out = NULL; *size = 0; c.err = jpeg_std_error(&e); jpeg_create_compress(&c); jpeg_mem_dest(&c, &out, size);
+	c.image_width = w; c.image_height = h; c.input_components = channels; c.in_color_space = channels == 3 ? JCS_RGB : JCS_GRAYSCALE; jpeg_set_defaults(&c); jpeg_set_quality(&c, quality, TRUE); c.comp_info[0].h_samp_factor = c.comp_info[0].v_samp_factor = 1; jpeg_start_compress(&c, TRUE);
+	if (channels == 3) { GByteArray *x = exif(s); jpeg_write_marker(&c, JPEG_APP0 + 1, x->data, x->len); g_byte_array_unref(x); }
+	while (c.next_scanline < c.image_height) { JSAMPROW r = (JSAMPROW) px + c.next_scanline * line; jpeg_write_scanlines(&c, &r, 1); }
+	jpeg_finish_compress(&c); jpeg_destroy_compress(&c); return out;
+}
+/* rep: may be NULL; its gain map makes the photo shine on HDR screens */
+static gboolean write_jpeg(const Shot *s, const guint8 *rgb, const PppReport *rep)
+{
+	const int W = s->m->eng->out_w, H = s->m->eng->out_h; const double cut = s->zoom >= 1.95 ? s->zoom / 2 : s->zoom; /* the fine grid already covers the middle half */
+	const int w = (int) (W / cut) & ~7, h = (int) (H / cut) & ~7, x0 = (W - w) / 2, y0 = (H - h) / 2; unsigned long n, m; guint8 *out = pack_jpeg(s, rgb + ((size_t) y0 * W + x0) * 3, 3, (size_t) W * 3, w, h, 93, &n);
+	if (rep && rep->gain) {
+		const int gw = rep->gain_w * (gint64) w / W, gh = rep->gain_h * (gint64) h / H; guint8 *map = pack_jpeg(s, rep->gain + (size_t) ((rep->gain_h - gh) / 2) * rep->gain_w + (rep->gain_w - gw) / 2, 1, rep->gain_w, gw, gh, 88, &m); size_t all; guint8 *both = ultrahdr_join(out, n, map, m, rep->gain_max, &all);
+		free(map); if (both) { free(out); out = both; n = all; }
+	}
+	g_autofree char *tmp = g_strconcat(s->path, ".part", NULL); FILE *f = fopen(tmp, "wb"); gboolean ok = f && fwrite(out, 1, n, f) == n; if (f) ok = fclose(f) == 0 && ok; free(out); return ok && rename(tmp, s->path) == 0;
 }
 static gboolean finished(gpointer p)
 {
@@ -340,9 +349,9 @@ static void work(gpointer p, gpointer data)
 		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\n", s->us, s->gain, s->n); g_file_set_contents(m, t, -1, NULL);
 		for (int i = 0; i < s->n; i++) { g_autofree char *q = g_strdup_printf("%s/00-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[i], e->w * 2, e->h, f); fclose(f); } }
 	}
-	if (!rgb || e->develop(s->f, s->n, &in, rgb, &r)) s->error = g_strdup("Не хватило памяти для обработки"); else if (!write_jpeg(s, rgb)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
+	if (!rgb || e->develop(s->f, s->n, &in, rgb, &r)) s->error = g_strdup("Не хватило памяти для обработки"); else if (!write_jpeg(s, rgb, &r)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
 	for (int i = 0; i < s->n; i++) g_free(s->f[i]);
-	g_free(rgb); s->used = r.used; s->secs = (g_get_monotonic_time() - s->t0) / 1e6;
+	free(r.gain); g_free(rgb); s->used = r.used; s->secs = (g_get_monotonic_time() - s->t0) / 1e6;
 	g_message("shot: %d/%d frames, %.0f us x%.1f, shake %.1f px, align %.0f merge %.0f finish %.0f ms, saved after %.1f s", r.used, s->n, s->us, s->gain, r.shake, r.ms_align, r.ms_merge, r.ms_finish, s->secs); g_idle_add(finished, s);
 }
 
@@ -426,7 +435,7 @@ static gpointer astro_run(gpointer p)
 		if (added % 12 == 1 && s->quick) { const int pw = e->w / 16 & ~1, ph = e->h / 16 & ~1; guint8 *o = g_malloc(pw * ph * 3); astro_preview(s->astro, o, pw, ph); Quick *z = g_new(Quick, 1); *z = (Quick) { g_bytes_new_take(o, pw * ph * 3), pw, ph, s->orient, s->quick, s->quick_data }; g_idle_add(quick_done, z); }
 	}
 	AstroStatus st; astro_status(s->astro, &st); guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3);
-	if (!added || !rgb || astro_finish(s->astro, rgb, NULL)) s->error = g_strdup("Не удалось собрать снимок звёзд"); else if (!write_jpeg(s, rgb)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
+	if (!added || !rgb || astro_finish(s->astro, rgb, NULL)) s->error = g_strdup("Не удалось собрать снимок звёзд"); else if (!write_jpeg(s, rgb, NULL)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
 	g_message("astro: %d of %d frames added, %d tracked, %d stars, turn %.3f, k1 %.3f, sky %.0f %%, %d hot, %.0f ms a frame", added, s->n, st.aligned, st.stars, st.turn, st.k1, st.sky_part * 100, st.hot, st.ms_mean);
 	astro_free(s->astro); g_free(rgb); g_async_queue_unref(s->q); s->used = added; s->secs = (g_get_monotonic_time() - s->t0) / 1e6; g_idle_add(finished, s); return NULL;
 }
@@ -464,7 +473,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 		c->saved_us = c->tus; c->saved_gain = c->tgain; float ev = MAX(c->tus * c->tgain, MIN(c->tev, 1920000)), us, gain; /* the viewfinder may be at its limit: tev is what the scene asks for */
 		if (mode == PPP_MODE_TRIPOD) { us = CLAMP(ev / 1.5f, 40.f, 200000.f); s->target = 16; } else { /* about 2.5 px of smear: 120 ms when propped up, 30 ms in a shaky hand */ us = CLAMP(ev / 4, 40.f, CLAMP(2500 / MAX(c->speed, .001f), 30000, 120000)); s->target = ev / us > 7 ? 20 : 14; }
 		if (us > 10000) us = floorf(us / 10000) * 10000;
-		gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); ppp_expose(c, us, gain); s->fixed = TRUE; c->want = s; c->wskip = 1; g_mutex_unlock(&c->lock); return;
+		gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); ppp_expose(c, us, gain); s->fixed = TRUE; c->want = s; c->wskip = 2; /* the first frame after a change may still have the old gain: noisier, it passed for the sharpest and pushed the others out */ g_mutex_unlock(&c->lock); return;
 	}
 	/* newest frames first, as long as exposure is the same and the lens was at rest */
 	Copy *k = g_new0(Copy, 1); k->c = c; k->s = s; const Buf *l = &c->b[c->held[c->nheld - 1]]; s->us = l->us; s->gain = l->gain; int keep = c->nfrozen ? 0 : c->nheld; /* the previous burst is still being copied: take the next frames */

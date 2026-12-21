@@ -7,7 +7,7 @@ fast = ['-O3', '-ffast-math', '-Wno-misleading-indentation']
 if host_machine.cpu_family() == 'aarch64'
   fast += cc.get_supported_arguments('-mcpu=cortex-a72', '-mlow-precision-div', '-mlow-precision-sqrt')
 endif
-engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/camera.c', 'src/video.c', 'src/steady.c', 'src/astro.c', 'src/darkcal.c', c_args: fast,
+engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/camera.c', 'src/video.c', 'src/steady.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
   dependencies: [dependency('gio-2.0'), dependency('epoxy'), dependency('libjpeg'), dependency('threads'), dependency('gstreamer-app-1.0'), dependency('gstreamer-video-1.0'), cc.find_library('m')])
 executable('camera-ppp', 'src/main.vala', 'src/window.vala', 'src/viewfinder.vala', 'src/settings.vala', 'src/ppp.vapi', res, include_directories: include_directories('src'),
   dependencies: [declare_dependency(link_with: engine),

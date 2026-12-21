@@ -296,6 +296,8 @@ typedef struct {
 	float (*trust)[BY][BX]; float shake[MAXN], drop[MAXN], sharp[MAXN];
 	float wb[3], m[9]; Rows *rows;
 	uint16_t *mrg[3], *clean[3]; float power[BY][BX], width[BY][BX], means[BY][BX][4];
+	float tone[161], head;      /* tone curve of this photo; how far its lights reach over white, stops */
+	uint8_t *gain; float gain_max;
 	float norm, spread, ev; int fine; float *ab[4]; int lw, lh;
 	uint8_t *rgb;
 } Job;
@@ -808,6 +810,24 @@ static inline void colour(const Job *j, size_t i, float *o)
 static int cmpf(const void *a, const void *b) { float x = *(const float *) a, y = *(const float *) b; return (x > y) - (x < y); }
 
 #define DS 8
+/* log2 of the light that shows as L* */
+static float light_of(float L) { return flog2(powf((L + 16) / 116, 3)); }
+/* The curve measured on lamp-lit rooms lifts the middle and rolls off everything over the 97th percentile. That is right while
+ * little lies above it. Where windows or street lamps reach stops higher it left them white and the rest pale. For such scenes
+ * the second curve, read off a Pixel's photo of the same yard at night (tools/tone.py): the middle 15 L* darker, the top third of
+ * the scale kept for the lights, as many stops as they need. */
+static void tone_for(Job *j)
+{
+	static const float at[][2] = { { -5.1f, 5 }, { -4.4f, 11 }, { -3.6f, 20 }, { -2.9f, 28 }, { -2.1f, 38 }, { -1.4f, 50 }, { -.6f, 61 }, { .1f, 69 } }; enum { K = sizeof at / sizeof *at };
+	const float w = CLAMP((j->head - .9f) / 1.6f, 0.f, 1.f), top = MAX(j->head, 1.f);
+	for (int i = 0; i <= 160; i++) {
+		float x = i * .1f - 12, L, o = CAL_TONE[i], h; int k = 0;
+		if (x <= at[0][0]) h = light_of(at[0][1]) + (x - at[0][0]);
+		else if (x >= at[K-1][0]) { L = at[K-1][1] + 28 * (1 - powf(1 - MIN((x - at[K-1][0]) / (top - at[K-1][0]), 1.f), 1.3f)); h = light_of(L); }
+		else { while (x > at[k+1][0]) k++; h = light_of(at[k][1] + (at[k+1][1] - at[k][1]) * (x - at[k][0]) / (at[k+1][0] - at[k][0])); }
+		j->tone[i] = o + w * (h - o);
+	}
+}
 static int analyse(Job *j)
 {
 	j->norm = 1 / WHITE; int w = j->lw = W / DS, h = j->lh = H / DS; size_t n = (size_t) w * h; float *Y = malloc(n * 5 * sizeof *Y);
@@ -827,6 +847,11 @@ static int analyse(Job *j)
 		j->ab[k] = malloc(n * sizeof(float));
 		if (!j->ab[k]) { free(Y); return -1; }
 	}
+	/* how far the lights go: the 99.9th percentile, in stops over white */
+	{ unsigned over[60] = { 0 }, c = 0; for (size_t i = 0; i < n; i++) if (L[i] > 0) over[MIN((int) (L[i] * 10), 59)]++; int k = 59; while (k > 0 && (c += over[k]) < n / 1000) k--; j->head = k * .1f; tone_for(j); }
+	/* Gain map of the HDR rendition: lights may shine up to 2.6 stops brighter than the photo shows them, white paper stays. */
+	j->gain_max = CLAMP(j->head, 0.f, 2.6f); if (j->gain_max > .4f && !j->fine && (j->gain = malloc(n)))
+		for (size_t i = 0; i < n; i++) { float x = CLAMP((L[i] + .4f) / (j->head + .4f), 0.f, 1.f); j->gain[i] = 255 * x * x * (3 - 2 * x) + .5f; }
 	tone_guide(L, w, h, 90 / DS, .35f, j->ab[0], j->ab[1], Y);
 	tone_guide(L, w, h, 24 / DS, .08f, j->ab[2], j->ab[3], Y);
 	free(Y); return 0;
@@ -845,7 +870,16 @@ static _Atomic long prof[8];
 #define MARK(k)
 #endif
 /* Y, B, E and T are recycled full-tile scratch planes. E aliases C[1]. */
-static void chroma(const Job *j, float *C[3], const float *X, int w, int h,
+/* How much noisier a place is than the photo on average. Where something moved only one or two frames took part: a passer-by at
+ * night came out as coloured grain while everything around was clean. */
+static __thread int t_uneven;   /* this strip has such places at all */
+static float local_noise(const Job *j, int y, int x)
+{
+	if (!t_uneven) return 1;
+	float fy = CLAMP((y + .5f) / BLK - .5f, 0.f, BY - 1.001f), fx = CLAMP((x + .5f) / BLK - .5f, 0.f, BX - 1.001f); int iy = fy, ix = fx; fy -= iy; fx -= ix;
+	float a = j->power[iy][ix] * (1 - fx) + j->power[iy][ix+1] * fx, b = j->power[iy+1][ix] * (1 - fx) + j->power[iy+1][ix+1] * fx; return CLAMP((a + (b - a) * fy) / MAX(j->spread, 1e-6f), 1.f, 30.f);
+}
+static void chroma(const Job *j, int a0, int b0, float *C[3], const float *X, int w, int h,
                    float n2, float model, float *Y, float *B, float *E, float *T)
 {
 	/* Both chroma axes use the same luma guide. Regress on half-size
@@ -872,17 +906,18 @@ static void chroma(const Job *j, float *C[3], const float *X, int w, int h,
 	box_small(detail,energy,hw,hh,2,T);
 	box_small(strength,mc,hw,hh,2,T); box_small(guard,cov,hw,hh,2,T);
 	for (int i = 0; i < hn; i++) {
+		const float grain = local_noise(j, a0 + i / hw * 2, b0 + i % hw * 2);
 		float v = MAX(energy[i]-mc[i]*mc[i]-cov[i]*cov[i],0.f);
-		float noise = (model*mg[i]+read)*j->spread;     /* by the frames that really took part, not by those taken */
+		float noise = (model*mg[i]+read)*j->spread*grain;     /* by the frames that really took part, not by those taken */
 		float lum = MAX(ig[i]-mg[i]*mg[i],0.f);
-		ig[i] = 1.f/(lum + 25*n2*(mg[i]+.02f));
+		ig[i] = 1.f/(lum + 25*n2*grain*(mg[i]+.02f));
 		/* CFA offsets can create chroma at a pure luminance edge.
 		 * The blue gain also amplifies sensor noise under warm light. */
 		v -= .08f*lum;
 		/* Near bright edges, keep the wide fit unless there is
 		 * strong colour over a larger area than the fringe itself. */
 		float clip = CLAMP((mg[i]+2.5f*sqrtf(lum))/(j->norm*WHITE)*5.f-3.25f,0.f,1.f);
-		float threshold = (noise+5.f*read*j->spread)*(1.6f+2.24f*j->wb[2]*j->wb[2]);
+		float threshold = (noise+5.f*read*j->spread*grain)*(1.6f+2.24f*j->wb[2]*j->wb[2]);
 		guard[i] = 1.f-clip*CLAMP(1.5f - 3.f*energy[i]/(lum+mg[i]*mg[i]+1e-6f),0.f,1.f);
 		detail[i] = CLAMP((v-threshold)/(threshold+1e-9f),0.f,1.f);
 	}
@@ -943,6 +978,7 @@ static void finish_strip(int s, void *p)
 	if (!buf) { j->failed = 1; return; }
 	float *C[3], *Y = buf + 3 * n, *S = buf + 4 * n, *A = buf + 5 * n, *B = buf + 6 * n, *T = buf + 7 * n, *X = buf + 8 * n, *E = buf + n; /* reuse the green residual until the final conversion */
 	for (int c = 0; c < 3; c++) C[c] = buf + c * n;
+	t_uneven = 0; if (!j->fine) for (int y = MAX(a0 / BLK - 1, 0); y <= MIN((a0 + h) / BLK + 1, BY - 1); y++) for (int x = MAX(b0 / BLK - 1, 0); x <= MIN((b0 + w) / BLK + 1, BX - 1); x++) t_uneven |= j->power[y][x] > 1.3f * j->spread;
 	for (int y = 0; y < h; y++) {
 		size_t row = (size_t)CLAMP(a0+y,0,H-1)*W;
 		for (int x = 0; x < w; x++) {
@@ -964,7 +1000,7 @@ static void finish_strip(int s, void *p)
 	for (size_t i = 0; i < n; i++) S[i] = Y[i]*Y[i];
 	box_small(S,B,w,h,radius,T);
 	for (size_t i = 0; i < n; i++) {
-		float v = n2*(A[i]+.01f+.45f*unit_read), texture = MAX(B[i]-A[i]*A[i]-2.5f*v,0.f);
+		float v = n2*local_noise(j, a0 + (int) (i / w), b0 + (int) (i % w))*(A[i]+.01f+.45f*unit_read), texture = MAX(B[i]-A[i]*A[i]-2.5f*v,0.f);
 		S[i] = texture / (texture+1.4f*v);
 		B[i] = A[i]*(1-S[i]);
 	}
@@ -982,7 +1018,7 @@ static void finish_strip(int s, void *p)
 		int up = y ? -w : 0, dn = y < h-1 ? w : 0;
 		for (int x = 0; x < w; x++) {
 			int i = y*w+x;
-			float m = (T[i+up]+T[i]+T[i+dn])*(1.f/9), v = n2*(A[i]+extra);
+			float m = (T[i+up]+T[i]+T[i+dn])*(1.f/9), v = n2*local_noise(j, a0+y, b0+x)*(A[i]+extra);
 			float texture = MAX((B[i+up]+B[i]+B[i+dn])*(1.f/9)-m*m-2*v,0.f);
 			float near = m+texture/(texture+v)*(Y[i]-m);
 			X[i] = MAX(X[i]+E[i]*near,1e-4f);
@@ -990,7 +1026,7 @@ static void finish_strip(int s, void *p)
 	}
 	memcpy(S,E,n*sizeof *S);
 	MARK(1);
-	chroma(j,C,X,w,h,n2,model,Y,B,E,T);
+	chroma(j,a0,b0,C,X,w,h,n2,model,Y,B,E,T);
 	MARK(2);
 	/* Steepen edges and lift texture with the Laplacian of a 3x3 binomial:
 	 * it peaks near a quarter cycle and is zero at the mosaic frequencies.
@@ -1018,7 +1054,7 @@ static void finish_strip(int s, void *p)
 			float fx = (x0 + x + .5f) / DS - .5f; int xi = fx; fx -= xi;
 #define AT(k) (V[k][xi] + fx * (V[k][xi + 1] - V[k][xi]))
 			float base = AT(0) * Lx[x] + AT(1), mid = AT(2) * Lx[x] + AT(3), t = CLAMP((base + 12) * 10, 0.f, 159.9f); int ti = t; t -= ti;
-			ba[x] = CAL_TONE[ti] + t * (CAL_TONE[ti + 1] - CAL_TONE[ti]) + CAL_MID * (mid - base) + CAL_DETAIL * (Lx[x] - mid);
+			ba[x] = j->tone[ti] + t * (j->tone[ti + 1] - j->tone[ti]) + CAL_MID * (mid - base) + CAL_DETAIL * (Lx[x] - mid);
 			/* Back off local contrast as shadows approach the noise floor. */
 			float detail = Lx[x]-mid;
 			float confidence = xx[x]/(xx[x]+6*n2);
@@ -1114,6 +1150,11 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 done:
 	free_pyramids(j);
 	for (int c = 0; c < 3; c++) { free(j->mrg[c]); free(j->clean[c]); }
+	if (rep && j->gain && !j->failed) { /* the part of the map that the photo shows */
+		const int c = PPP_CROP / DS, gw = PPP_OUT_W / DS, gh = PPP_OUT_H / DS; for (int y = 0; y < gh; y++) memmove(j->gain + (size_t) y * gw, j->gain + (size_t) (y + c) * j->lw + c, gw);
+		rep->gain = j->gain; rep->gain_w = gw; rep->gain_h = gh; rep->gain_max = j->gain_max; j->gain = NULL;
+	}
+	free(j->gain);
 	for (int k = 0; k < 4; k++) free(j->ab[k]);
 	free(j->rows); free(j->trust); free(j);
 #ifdef __GLIBC__
