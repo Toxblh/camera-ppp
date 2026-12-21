@@ -43,7 +43,11 @@ typedef struct {
 typedef struct { guint8 *map; size_t len; int fd; float us, gain; int focus; guint seq; gboolean steady; float mean; } Buf;
 typedef struct { guint8 *f[32]; int n, target; gboolean dark; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; } Shot;
 
+/* what the viewfinder needs of the newest frame, under a lock of its own */
+typedef struct { gboolean ok; int id; float gain, mean, level, white, rg, bg, step, px, py, sx, sy; } View;
+
 struct _PppCamera {
+	View view; GMutex vlock; gint shown; double progress; char *said;
 	const Model *m; int w, h; gboolean video; Video *v; int pfd;
 	int vfd, sfd, lfd, stride; double line_us; Buf b[NBUF]; int nb;
 	GThread *thread; GMutex lock; gint quit;
@@ -59,7 +63,7 @@ struct _PppCamera {
 	int steadiness;
 	PppQuick quick; gpointer quick_data;
 	/* GL */
-	float lookm[9]; gboolean looked; int drawn; gint64 drawn_at; guint hist[2], hfb[2], ntex, nfb, clean; int hw, hh, hnow, hrot; float hzoom; guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
+	float lookm[9]; gboolean looked; int drawn; gint64 drawn_at; guint hist[2], hfb[2], ntex, nfb, clean, dark; int hw, hh, hnow, hrot; float hzoom; guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
 };
 
 

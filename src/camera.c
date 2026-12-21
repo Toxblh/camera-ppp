@@ -25,7 +25,7 @@ static gboolean fmt_set(int fd, int pad, guint32 code, int w, int h)
 static void crop_set(int fd, int pad, int w, int h) { struct v4l2_subdev_selection s = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = pad, .target = V4L2_SEL_TGT_CROP, .r = { 0, 0, w, h } }; ioctl(fd, VIDIOC_SUBDEV_S_SELECTION, &s); }
 
 static const Model MODELS[2] = {
-	{ "imx258", &ppp_rear, FALSE, 4208, 3120, 0, 0, MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_SRGGB10, 120, 16, 2104, 1560, 2048, 1518, 364, 22 },
+	{ "imx258", &ppp_rear, FALSE, 4208, 3120, 0, 0, MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_SRGGB10, 32, 16, 2104, 1560, 2048, 1518, 364, 22 },
 	{ "ov8858", &ppp_front, TRUE, 3264, 2448, 17, 9, MEDIA_BUS_FMT_SBGGR10_1X10, V4L2_PIX_FMT_SBGGR10, 24, 8, 3264, 2448, 2176, 1632, 294, 24 },
 };
 gboolean ppp_setup(PppCamera *c, GError **error)
@@ -350,7 +350,11 @@ static gpointer run(gpointer p)
 			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
 			if (w->n == w->target) { g_mutex_lock(&c->lock); c->want = NULL; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); submit(w); }
 		}
-		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms); cells_probe(c, q); focus(c, q);
+		/* To the screen before focusing, which takes up to 20 ms: the picture used to wait for it, now less, now more. Metering
+		 * comes first, it is quick, and every picture must be shown by its own brightness or lamp flicker shows. */
+		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms);
+		g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, c->px, c->py, c->sx, c->sy }; g_mutex_unlock(&c->vlock); g_atomic_int_set(&c->shown, c->seq);
+		g_mutex_unlock(&c->lock); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q);
 		if (c->seq % (c->seq < 40 ? 8 : 24) == 1) { float rg, bg; g_mutex_unlock(&c->lock); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, 2, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : .25f; c->rg += a * (rg - c->rg); c->bg += a * (bg - c->bg); }
 		c->held[c->nheld++] = b.index;
 		while (c->nheld > 2 && (c->nheld > HOLD || c->nheld + c->nfrozen > c->nb - 5)) { queue(c, c->held[0]); memmove(c->held, c->held + 1, --c->nheld * sizeof *c->held); }
@@ -398,11 +402,11 @@ const char *PPP_VS = "#version 300 es\nout vec2 p;void main(){p=vec2((gl_VertexI
 /* p is the widget, y up. The sensor sits a quarter turn off the portrait screen. */
 static const char *FSRC = "#version 310 es\nprecision highp float;in vec2 p;out vec4 o;uniform sampler2D raw,lens;uniform highp sampler3D look;uniform vec3 wb;uniform float k,black;uniform mat3x2 map;uniform vec2 size,off;uniform ivec2 org;uniform vec2 texel,noise;"
 	"void main(){vec2 s=map*vec3(p.x,1.-p.y,1.);s=clamp(s,0.,1.);ivec2 q=ivec2((off+s*(size-2.*off))*.5)*2+org;"
-	/* Five cells of red, two greens and blue, each cell in one fetch, the extremes of every colour dropped: neither defects nor
+	/* Five cells of red, two greens and blue, each cell in one fetch and all in one pair of rows (memory is what costs), the extremes of every colour dropped: neither defects nor
 	 * phase pixels reach the screen. One fetch a cell: 20 ms a picture instead of 43. */
 	"vec2 at=(vec2(q)+1.)*texel;vec4 g=textureGather(raw,at),v=g,hi=g,lo=g;"
 	"\n#define S(x,y) g=textureGatherOffset(raw,at,ivec2(x,y));v+=g;hi=max(hi,g);lo=min(lo,g);\n"
-	"S(-2,-2)S(2,-2)S(-2,2)S(2,2)"
+	"S(-4,0)S(-2,0)S(2,0)S(4,0)"
 	"v=(v-hi-lo)*(255./3.)-black;vec3 c=vec3(v.w,.5*(v.x+v.z),v.y);"
 	"c=max(c,0.)/239.;c=min(c*wb,vec3(1.))*texture(lens,s*(16./17.)+.5/17.).rgb;"
 	"c=texture(look,sqrt(sqrt(min(c*k*.125,1.)))*(32./33.)+.5/33.).rgb;"
@@ -412,13 +416,14 @@ static const char *FSRC = "#version 310 es\nprecision highp float;in vec2 p;out 
  * Whether something moved is asked of small areas, where noise is weak: single pixels used to look like movement in the dark. */
 static const char *CVS = "#version 300 es\nuniform vec2 px;out highp vec2 p;out highp vec4 q0,q1,q2,q3;void main(){p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);"
 	"vec2 u=vec2(1.5,.5)*px,w=vec2(-.5,1.5)*px,U=vec2(3.5,1.5)*px,W=vec2(-1.5,3.5)*px;q0=vec4(p+u,p-u);q1=vec4(p+w,p-w);q2=vec4(p+U,p-U);q3=vec4(p+W,p-W);}";
-static const char *CSRC = "#version 300 es\nprecision mediump float;in highp vec2 p;in highp vec4 q0,q1,q2,q3;layout(location=0) out vec4 o;layout(location=1) out vec4 seen;uniform sampler2D now,before;uniform float fresh;const vec3 Y=vec3(.299,.587,.114);"
+/* %s: with FAR four more neighbours, for the dark; in good light they would only cost time */
+static const char *CSRC = "#version 300 es\n%s\nprecision mediump float;in highp vec2 p;in highp vec4 q0,q1,q2,q3;layout(location=0) out vec4 o;layout(location=1) out vec4 seen;uniform sampler2D now,before;uniform float fresh;const vec3 Y=vec3(.299,.587,.114);"
 	"void main(){vec4 a=texture(now,p);float s=max(a.a*.25,.004);"
-	"vec3 t0=texture(now,q0.xy).rgb,t1=texture(now,q0.zw).rgb,t2=texture(now,q1.xy).rgb,t3=texture(now,q1.zw).rgb,t4=texture(now,q2.xy).rgb,t5=texture(now,q2.zw).rgb,t6=texture(now,q3.xy).rgb,t7=texture(now,q3.zw).rgb;"
+	"vec3 t0=texture(now,q0.xy).rgb,t1=texture(now,q0.zw).rgb,t2=texture(now,q1.xy).rgb,t3=texture(now,q1.zw).rgb;\n#ifdef FAR\nvec3 t4=texture(now,q2.xy).rgb,t5=texture(now,q2.zw).rgb,t6=texture(now,q3.xy).rgb,t7=texture(now,q3.zw).rgb;\n#endif\n"
 	"vec3 n=.5*(t0+t1),m=.5*n+.25*(t2+t3);float g=dot(m,Y)*.8+dot(a.rgb,Y)*.2,q=.845/s;"
-	"vec4 l0=(vec4(dot(t0,Y),dot(t1,Y),dot(t2,Y),dot(t3,Y))-g)*q,l1=(vec4(dot(t4,Y),dot(t5,Y),dot(t6,Y),dot(t7,Y))-g)*q;float e=dot(a.rgb,Y)-g;"
-	"float need=smoothstep(.005,.02,s);vec4 w0=max(1.-l0*l0,0.)*need,w1=max(1.-l1*l1,0.)*need;float k=mix(1.,.35+.65*smoothstep(1.5,3.,abs(e)/s),need);"
-	"vec3 c=(a.rgb*k+t0*w0.x+t1*w0.y+t2*w0.z+t3*w0.w+t4*w1.x+t5*w1.y+t6*w1.z+t7*w1.w)/(k+dot(w0,vec4(1.))+dot(w1,vec4(1.)));"
+	"vec4 l0=(vec4(dot(t0,Y),dot(t1,Y),dot(t2,Y),dot(t3,Y))-g)*q; float e=dot(a.rgb,Y)-g;"
+	"float need=smoothstep(.005,.02,s);vec4 w0=max(1.-l0*l0,0.)*need;float k=mix(1.,.35+.65*smoothstep(1.5,3.,abs(e)/s),need);"
+	"vec3 c=a.rgb*k+t0*w0.x+t1*w0.y+t2*w0.z+t3*w0.w;float sum=k+dot(w0,vec4(1.));\n#ifdef FAR\nvec4 l1=(vec4(dot(t4,Y),dot(t5,Y),dot(t6,Y),dot(t7,Y))-g)*q,w1=max(1.-l1*l1,0.)*need;c+=t4*w1.x+t5*w1.y+t6*w1.z+t7*w1.w;sum+=dot(w1,vec4(1.));\n#endif\nc/=sum;"
 	"vec3 f=abs(n-.5*(texture(before,q0.xy).rgb+texture(before,q0.zw).rgb));float moved=max(dot(f,Y),.4*max(f.r,max(f.g,f.b)))/(s*.6+.005),take=max(fresh,smoothstep(1.,2.4,moved));"
 	"o=vec4(mix(texture(before,p).rgb,c,take),1.);seen=o;}";
 guint ppp_program_gl(const char *vs, const char *fs, GError **error)
@@ -434,9 +439,10 @@ static void mapping(const PppCamera *c, float z, float ox, float oy, float m[6])
 	static const float R[2][3][6] = { { { 1,0, 0,1, 0,0 }, { 0,-1, 1,0, 0,1 }, { -1,0, 0,-1, 1,1 } }, { { -1,0, 0,1, 1,0 }, { 0,-1, -1,0, 1,1 }, { 1,0, 0,-1, 0,1 } } };
 	const float *r = R[c->m->front][CLAMP(c->rot, 0, 2)]; for (int i = 0; i < 4; i++) m[i] = r[i] / z; m[4] = (r[4] - .5f) / z + .5f + ox; m[5] = (r[5] - .5f) / z + .5f + oy;
 }
+static guint clean_program(const char *option, GError **error) { g_autofree char *f = g_strdup_printf(CSRC, option); return ppp_program_gl(CVS, f, error); }
 static gboolean gl_setup(PppCamera *c, GError **error)
 {
-	if (!(c->prog = ppp_program_gl("#version 310 es\nout vec2 p;void main(){p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}", FSRC, error)) || !(c->clean = ppp_program_gl(CVS, CSRC, error))) return FALSE;
+	if (!(c->prog = ppp_program_gl("#version 310 es\nout vec2 p;void main(){p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}", FSRC, error)) || !(c->clean = clean_program("", error)) || !(c->dark = clean_program("#define FAR", error))) return FALSE;
 	glGenVertexArrays(1, &c->vao); glGenTextures(1, &c->lens); glGenTextures(1, &c->tone);
 	float t[289][3]; for (int i = 0; i < 289; i++) for (int k = 0; k < 3; k++) t[i][k] = c->m->eng->lens_table(k)[i];
 	glBindTexture(GL_TEXTURE_2D, c->lens); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, 17, 17, 0, GL_RGB, GL_FLOAT, t);
@@ -469,17 +475,20 @@ static void look_for(PppCamera *c, const float m[9])
 }
 gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
 {
-	if (++c->drawn == 150) { gint64 t = g_get_monotonic_time(); if (c->drawn_at) g_log("camera-ppp", G_LOG_LEVEL_DEBUG, "viewfinder: %.1f of %.1f pictures a second on the screen", 149e6 / (t - c->drawn_at), c->fps); c->drawn = 0; } if (c->drawn == 1) c->drawn_at = g_get_monotonic_time();
+	{ /* pace: refreshes of the screen between pictures, and the age of a picture (end of its readout to now) */
+		static int every[8], n; static gint64 was, start; static double age, worst; gint64 t = g_get_monotonic_time(); if (c->drawn == 0) { memset(every, 0, sizeof every); n = 0; age = worst = 0; start = t; } else every[CLAMP((int) lrint((t - was) / 16667.), 0, 7)]++;
+		was = t; c->drawn = 1; double a = (t - c->last) / 1e3; if (a < 1000) { age += a; worst = MAX(worst, a); } if (++n == 150) { g_log("camera-ppp", G_LOG_LEVEL_DEBUG, "viewfinder: %.1f of %.1f pictures a second on the screen; refreshes between them 1:%d 2:%d 3:%d 4:%d more:%d; age %.0f ms, worst %.0f", 149e6 / (t - start), c->fps, every[1] + every[0], every[2], every[3], every[4], every[5] + every[6] + every[7], age / n, worst); c->drawn = 0; }
+	}
 	if (c->video) return ppp_video_render(c, w, h, error);
 	if (!c->gl && !gl_setup(c, error)) return FALSE;
 	/* the newest frame stays out of the driver's hands for several more frames */
-	g_mutex_lock(&c->lock); int i = c->nheld ? c->held[c->nheld - 1] : -1; float rg = c->rg, bg = c->bg, z = c->zoom, k = exp2f(c->ev) / MAX(c->white, .015f), map[6];
-	if (i >= 0) k *= CLAMP(c->level / c->b[i].mean, .4f, 2.5f);
+	g_mutex_lock(&c->vlock); const View v = c->view; g_mutex_unlock(&c->vlock); int i = v.ok ? v.id : -1; float rg = v.rg, bg = v.bg, z = c->zoom, k = exp2f(c->ev) / MAX(v.white, .015f), map[6];
+	if (i >= 0 && v.mean > 0) k *= CLAMP(v.level / v.mean, .4f, 2.5f);
 	/* zoomed in, hand shake is magnified too: hold the picture still within the cut-off border */
-	float room = CLAMP((z - 1.3f) * .5f, 0, 1) * .5f * (1 - 1 / z) * .5f, ox = CLAMP((c->px - c->sx) / c->w, -room, room), oy = CLAMP((c->py - c->sy) / c->h, -room, room); mapping(c, z, ox, oy, map); g_mutex_unlock(&c->lock);
+	float room = CLAMP((z - 1.3f) * .5f, 0, 1) * .5f * (1 - 1 / z) * .5f, ox = CLAMP((v.px - v.sx) / c->w, -room, room), oy = CLAMP((v.py - v.sy) / c->h, -room, room); mapping(c, z, ox, oy, map);
 	glViewport(0, 0, w, h); if (i < 0) { glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); return TRUE; }
 	glActiveTexture(GL_TEXTURE0); if (!c->tex[i] && !import(c, i, error)) return FALSE;
-	float gain = c->b[i].gain; GLint screen; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &screen); float fresh = CLAMP(.1f + c->step * .07f, .16f, .9f); /* past pictures help a still hand; in motion they would leave trails */
+	float gain = v.gain; GLint screen; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &screen); float fresh = CLAMP(.1f + v.step * .07f, .16f, .9f); /* past pictures help a still hand; in motion they would leave trails */
 	if (c->hw != w || c->hh != h) { if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); glDeleteTextures(1, &c->ntex); glDeleteFramebuffers(1, &c->nfb); } glGenTextures(2, c->hist); glGenFramebuffers(2, c->hfb); glGenTextures(1, &c->ntex); glGenFramebuffers(1, &c->nfb); for (int k = 0; k < 3; k++) { glBindTexture(GL_TEXTURE_2D, k < 2 ? c->hist[k] : c->ntex); glTexStorage2D(GL_TEXTURE_2D, 1, k < 2 ? GL_RGB10_A2 : GL_RGBA8, w, h); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR); glBindFramebuffer(GL_FRAMEBUFFER, k < 2 ? c->hfb[k] : c->nfb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, k < 2 ? c->hist[k] : c->ntex, 0); } c->hw = w; c->hh = h; fresh = 1; }
 	if (c->hzoom != z || c->hrot != c->rot) fresh = 1; c->hzoom = z; c->hrot = c->rot; c->hnow ^= 1; glBindFramebuffer(GL_FRAMEBUFFER, c->nfb);
 	float m[9], wb[3]; c->m->eng->color(rg, bg, m, wb);
@@ -491,8 +500,8 @@ gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
 	GLint shown = 0, kind = 0; glBindFramebuffer(GL_FRAMEBUFFER, screen); glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &kind); if (kind == GL_TEXTURE) glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &shown);
 	/* drawn into the history and the widget's own texture at once: a copy would cost another pass */
 	glBindFramebuffer(GL_FRAMEBUFFER, c->hfb[c->hnow]); if (shown) { glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, shown, 0); if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, 0, 0); shown = 0; } }
-	glDrawBuffers(shown ? 2 : 1, (GLenum[]) { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 }); glUseProgram(c->clean); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, c->ntex); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, c->hist[!c->hnow]);
-	glUniform1i(glGetUniformLocation(c->clean, "now"), 0); glUniform1i(glGetUniformLocation(c->clean, "before"), 1); glUniform2f(glGetUniformLocation(c->clean, "px"), 1.f / w, 1.f / h); glUniform1f(glGetUniformLocation(c->clean, "fresh"), fresh); glDrawArrays(GL_TRIANGLES, 0, 3);
+	const guint clean = gain * k > 40 || gain > 7 ? c->dark : c->clean; glDrawBuffers(shown ? 2 : 1, (GLenum[]) { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 }); glUseProgram(clean); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, c->ntex); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, c->hist[!c->hnow]);
+	glUniform1i(glGetUniformLocation(clean, "now"), 0); glUniform1i(glGetUniformLocation(clean, "before"), 1); glUniform2f(glGetUniformLocation(clean, "px"), 1.f / w, 1.f / h); glUniform1f(glGetUniformLocation(clean, "fresh"), fresh); glDrawArrays(GL_TRIANGLES, 0, 3);
 	if (shown) { glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, 0, 0); glDrawBuffers(1, (GLenum[]) { GL_COLOR_ATTACHMENT0 }); } else { glBindFramebuffer(GL_READ_FRAMEBUFFER, c->hfb[c->hnow]); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, screen); glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST); } glBindFramebuffer(GL_FRAMEBUFFER, screen); glBindVertexArray(0); glUseProgram(0); glActiveTexture(GL_TEXTURE0); return TRUE;
 }
 void ppp_camera_release_gl(PppCamera *c)
@@ -500,13 +509,14 @@ void ppp_camera_release_gl(PppCamera *c)
 	if (c->video) { ppp_video_release_gl(c); return; }
 	EGLDisplay d = eglGetCurrentDisplay(); for (int i = 0; i < NBUF; i++) { if (c->tex[i]) glDeleteTextures(1, &c->tex[i]); if (c->img[i]) eglDestroyImageKHR(d, c->img[i]); c->tex[i] = 0; c->img[i] = NULL; }
 	if (c->hist[0]) { glDeleteTextures(2, c->hist); glDeleteFramebuffers(2, c->hfb); glDeleteTextures(1, &c->ntex); glDeleteFramebuffers(1, &c->nfb); c->hist[0] = 0; c->hw = c->hh = 0; }
-	if (c->gl) { glDeleteProgram(c->prog); glDeleteProgram(c->clean); glDeleteVertexArrays(1, &c->vao); glDeleteTextures(1, &c->lens); glDeleteTextures(1, &c->tone); c->gl = FALSE; }
+	if (c->gl) { glDeleteProgram(c->prog); glDeleteProgram(c->clean); glDeleteProgram(c->dark); glDeleteVertexArrays(1, &c->vao); glDeleteTextures(1, &c->lens); glDeleteTextures(1, &c->tone); c->gl = FALSE; }
 }
 
 /* ---- the rest of the API ---- */
-guint ppp_camera_get_sequence(PppCamera *c) { g_mutex_lock(&c->lock); guint s = c->seq; g_mutex_unlock(&c->lock); return s; }
-char *ppp_camera_get_failure(PppCamera *c) { g_mutex_lock(&c->lock); char *s = g_strdup(c->failure); g_mutex_unlock(&c->lock); return s; }
-PppFocus ppp_camera_get_focus(PppCamera *c) { g_mutex_lock(&c->lock); PppFocus f = c->fstate; g_mutex_unlock(&c->lock); return f; }
+guint ppp_camera_get_sequence(PppCamera *c) { return c->video ? ({ g_mutex_lock(&c->lock); guint s = c->seq; g_mutex_unlock(&c->lock); s; }) : (guint) g_atomic_int_get(&c->shown); }
+/* asked by the window at every refresh of the screen: never wait for the camera thread */
+char *ppp_camera_get_failure(PppCamera *c) { if (!g_mutex_trylock(&c->lock)) return NULL; char *s = g_strdup(c->failure); g_mutex_unlock(&c->lock); return s; }
+PppFocus ppp_camera_get_focus(PppCamera *c) { return c->fstate; }
 int ppp_get_pending(void) { return g_atomic_int_get(&pending); }
 void ppp_camera_focus_at(PppCamera *c, double x, double y)
 {
@@ -517,10 +527,10 @@ void ppp_camera_set_rotation(PppCamera *c, int quarter_turns) { g_mutex_lock(&c-
 void ppp_camera_move_lens(PppCamera *c, int pos) { g_mutex_lock(&c->lock); ppp_lens(c, pos); c->foff = 0; c->fstart = g_get_monotonic_time(); g_mutex_unlock(&c->lock); }
 void ppp_camera_set_zoom(PppCamera *c, double z) { g_mutex_lock(&c->lock); c->zoom = CLAMP(z, 1, 8); g_mutex_unlock(&c->lock); }
 void ppp_camera_set_brightness(PppCamera *c, double ev) { g_mutex_lock(&c->lock); c->ev = CLAMP(ev, -3, 3); g_mutex_unlock(&c->lock); }
-double ppp_camera_get_progress(PppCamera *c) { g_mutex_lock(&c->lock); double p = c->want ? c->want->n / (double) c->want->target : -1; g_mutex_unlock(&c->lock); return p; }
+double ppp_camera_get_progress(PppCamera *c) { if (g_mutex_trylock(&c->lock)) { c->progress = c->want ? c->want->n / (double) c->want->target : -1; g_mutex_unlock(&c->lock); } return c->progress; }
 char *ppp_camera_describe(PppCamera *c)
 {
-	g_mutex_lock(&c->lock); char *s = g_strdup_printf("%.0f к/с  1/%.0f  ISO %.0f  фокус %d  рука %.1f", c->fps, 1e6 / MAX(c->us, 1), c->gain * 100, c->fpos, c->speed * 10); g_mutex_unlock(&c->lock); return s;
+	if (!c->said || g_mutex_trylock(&c->lock)) { gboolean first = !c->said; g_free(c->said); if (first) g_mutex_lock(&c->lock); c->said = g_strdup_printf("%.0f к/с  1/%.0f  ISO %.0f  фокус %d  рука %.1f", c->fps, 1e6 / MAX(c->us, 1), c->gain * 100, c->fpos, c->speed * 10); g_mutex_unlock(&c->lock); } return g_strdup(c->said);
 }
 static int last_focus = 240;
 PppCamera *ppp_camera_new(gboolean front, gboolean video, GError **error)
@@ -528,7 +538,7 @@ PppCamera *ppp_camera_new(gboolean front, gboolean video, GError **error)
 	PppCamera *c = g_new0(PppCamera, 1); c->m = &MODELS[front ? 1 : 0]; c->video = video;
 	if (video && g_getenv("PPP_ISP_FULL")) { static Model full; full = *c->m; full.vw = full.w; full.vh = full.h; full.sw = full.w & ~63; full.sh = full.h; c->m = &full; } /* experiment */
 	 defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
-	g_mutex_init(&c->lock); c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1;
+	g_mutex_init(&c->lock); g_mutex_init(&c->vlock); c->progress = -1; c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1;
 	if (!ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }
 	struct v4l2_ext_control x = { .id = V4L2_CID_PIXEL_RATE }; struct v4l2_ext_controls xs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &x };
 	c->line_us = !ioctl(c->sfd, VIDIOC_G_EXT_CTRLS, &xs) && x.value64 ? (c->w + ppp_get_ctrl(c->sfd, V4L2_CID_HBLANK)) * 1e6 / x.value64 : 10.519;
@@ -546,5 +556,5 @@ void ppp_camera_free(PppCamera *c)
 	for (int i = 0; i < NBUF; i++) { if (c->b[i].map) munmap(c->b[i].map, c->b[i].len); if (c->b[i].fd >= 0) close(c->b[i].fd); }
 	if (c->sfd >= 0) ppp_set_ctrl(c->sfd, V4L2_CID_DIGITAL_GAIN, PPP_DIGITAL(c)); /* what other programs expect */
 	if (c->vfd >= 0) close(c->vfd); if (c->sfd >= 0) close(c->sfd); if (c->lfd >= 0) close(c->lfd); if (c->pfd >= 0) close(c->pfd);
-	g_free(c->failure); g_mutex_clear(&c->lock); g_free(c);
+	g_free(c->failure); g_mutex_clear(&c->lock); g_mutex_clear(&c->vlock); g_free(c->said); g_free(c);
 }
