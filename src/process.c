@@ -539,7 +539,6 @@ static void blur1(const float *in, float *out, int w, int h, const float *k, flo
 #define FS 64                    /* output tile height, width */
 #define FW 256
 #define FNX ((PPP_OUT_W + FW - 1) / FW)
-#define FM 12                    /* margin */
 #ifdef PROF
 static _Atomic long prof[8];
 #define MARK(k) do { double t_ = now_ms(); prof[k] += (long) ((t_ - tp) * 1000); tp = t_; } while (0)
@@ -551,7 +550,7 @@ static void finish_strip(int s, void *p)
 #ifdef PROF
 	double tp = now_ms();
 #endif
-	Job *j = p; int y0 = PPP_CROP + s / FNX * FS, y1 = MIN(y0 + FS, H - PPP_CROP), a0 = y0 - FM, h = (y1 - y0 + 2 * FM + 1) & ~1;
+	Job *j = p; const int FM = j->fine ? MIN(28, PPP_CROP) : 12; /* margin */ int y0 = PPP_CROP + s / FNX * FS, y1 = MIN(y0 + FS, H - PPP_CROP), a0 = y0 - FM, h = (y1 - y0 + 2 * FM + 1) & ~1;
 	int x0 = PPP_CROP + s % FNX * FW, x1 = MIN(x0 + FW, W - PPP_CROP), b0 = x0 - FM, w = (x1 - x0 + 2 * FM + 1) & ~1; size_t n = (size_t) w * h;
 	float *buf = malloc(n * 4 * 12), *C[3], *Y = buf + 3 * n, *S = buf + 4 * n, *A = buf + 5 * n, *B = buf + 6 * n, *T = buf + 7 * n, *X = buf + 8 * n, *E = buf + 9 * n, *Q = buf + 10 * n, *Z = buf + 11 * n;
 	for (int c = 0; c < 3; c++) C[c] = buf + c * n;
@@ -567,7 +566,9 @@ static void finish_strip(int s, void *p)
 	for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) { const float *q = S + (size_t) 2 * y * w + 2 * x; g[(size_t) y * hw + x] = .25f * (q[0] + q[1] + q[w] + q[w + 1]); }
 	for (int c = 0; c < 3; c += 2) {
 		for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) { const float *q = C[c] + (size_t) 2 * y * w + 2 * x; cc[(size_t) y * hw + x] = .25f * (q[0] + q[1] + q[w] + q[w + 1]); }
-		guide(g, cc, hw, hh, 3, j->fine ? 12.f * eps : eps, ca, cb);
+		guide(g, cc, hw, hh, 3, eps, ca, cb);
+		/* a sample of noise spreads over several fine pixels: smooth again, twice as wide */
+		if (j->fine) { for (size_t i = 0; i < hn; i++) cc[i] = ca[i] * g[i] + cb[i]; guide(g, cc, hw, hh, 7, 4 * eps, ca, cb); }
 		for (int y = 0; y < h; y++) { float fy = CLAMP((y - .5f) * .5f, 0.f, hh - 1.001f); int yi = fy; fy -= yi; const float *a = ca + (size_t) yi * hw, *b = cb + (size_t) yi * hw; float *o = C[c] + (size_t) y * w; const float *q = S + (size_t) y * w;
 			for (int x = 0; x < w; x++) { int xi = (x - 1) >> 1; float fx = (x & 1) ? .25f : .75f; if (x & 1) xi = x >> 1; xi = CLAMP(xi, 0, hw - 2); if (!x) fx = 0; float aa = (1-fy)*((1-fx)*a[xi]+fx*a[xi+1])+fy*((1-fx)*a[xi+hw]+fx*a[xi+hw+1]), bb = (1-fy)*((1-fx)*b[xi]+fx*b[xi+1])+fy*((1-fx)*b[xi+hw]+fx*b[xi+hw+1]); o[x] = aa * q[x] + bb; } }
 	}
