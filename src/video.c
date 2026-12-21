@@ -31,7 +31,7 @@ struct Video {
 	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; struct Encoder *enc; GThread *filmer, *film_thread;
 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
 	guint8 lin[256]; float linf[256];
-	gboolean pvalid;
+	gboolean pvalid; float was[3]; int waslevel; /* the view drawn last */
 	/* contrast focus */
 	float sharp, best; int bestpos, step, left; int wait;
 	/* recording */
@@ -364,8 +364,11 @@ void ppp_camera_set_steadiness(PppCamera *c, int level) { g_mutex_lock(&c->lock)
 double ppp_camera_get_recorded(PppCamera *c) { return c->v && c->v->pipe ? (g_get_monotonic_time() - c->v->rec0) / 1e6 : -1; }
 
 /* ---- preview: the same window that is filmed ---- */
-static const char *VFS = "#version 300 es\nprecision highp float;in vec2 p;out vec4 o;uniform sampler2D ty,tuv;uniform mat3x2 map;" WARP_GLSL
-	"void main(){vec2 s=at(map*vec3(p.x,1.-p.y,1.));float y=(texture(ty,s).r*255.-16.)/219.;vec2 c=(texture(tuv,s).rg*255.-128.)/224.;float t=max(abs(c.x),abs(c.y))*2.;c*=1.12+.45*(1.-t)*smoothstep(0.,.08,t);o=vec4(y+1.5748*c.y,y-.1873*c.x-.4681*c.y,y+1.8556*c.x,1.);}";
+static const char *VFS = "#version 300 es\nprecision highp float;in vec2 p;out vec4 o;uniform sampler2D ty,tuv;uniform mat3x2 map,back;uniform sampler2D before;uniform float fresh,tol;" WARP_GLSL
+	"void main(){vec2 s=at(map*vec3(p.x,1.-p.y,1.));float y=(texture(ty,s).r*255.-16.)/219.;vec2 c=(texture(tuv,s).rg*255.-128.)/224.;float t=max(abs(c.x),abs(c.y))*2.;c*=1.12+.45*(1.-t)*smoothstep(0.,.08,t);vec3 n=clamp(vec3(y+1.5748*c.y,y-.1873*c.x-.4681*c.y,y+1.8556*c.x),0.,1.);"
+	/* averaged along the camera's path, as in the photo viewfinder */
+	"vec2 u=back*vec3(p.x,1.-p.y,1.);u.y=1.-u.y;vec3 old=clamp(texture(before,u).rgb,n-tol,n+tol);float take=(u.x<0.||u.y<0.||u.x>1.||u.y>1.)?1.:fresh;vec3 e=n-old;float ey=dot(e,vec3(.299,.587,.114));"
+	"o=vec4(old+vec3(ey)*take+(e-vec3(ey))*(take<1.?take*.6:1.),1.);}";
 static gboolean plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride, int off, guint *t, EGLImage *im)
 {
 	EGLint a[] = { EGL_WIDTH, w, EGL_HEIGHT, h, EGL_LINUX_DRM_FOURCC_EXT, fourcc, EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, off, EGL_DMA_BUF_PLANE0_PITCH_EXT, stride, EGL_NONE }; if (!(*im = eglCreateImageKHR(d, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, a))) return FALSE;
@@ -374,17 +377,26 @@ static gboolean plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride
 gboolean ppp_video_render(PppCamera *c, int w, int h, GError **error)
 {
 	Video *v = c->v; if (!v->gl) { if (!(v->prog = ppp_program_gl(PPP_VS, VFS, error))) return FALSE; glGenVertexArrays(1, &v->vao); v->gl = TRUE; }
-	g_mutex_lock(&c->lock); int i = v->nheld ? v->held[v->nheld - 1] : -1; Warp wp; if (i >= 0) warp(c, v->b[i].n, v->soft, FALSE, &wp); int rot = c->rot; g_mutex_unlock(&c->lock);
+	g_mutex_lock(&c->lock); int i = v->nheld ? v->held[v->nheld - 1] : -1; Warp wp; if (i >= 0) warp(c, v->b[i].n, v->soft, FALSE, &wp); int rot = c->rot; float at[3], gain = c->gain; memcpy(at, i >= 0 && !v->level ? v->path[v->b[i].n % HIST] : v->soft, sizeof at); g_mutex_unlock(&c->lock);
 	glViewport(0, 0, w, h); glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); if (i < 0) return TRUE; glActiveTexture(GL_TEXTURE0);
 	if (!v->ty[i]) { EGLDisplay d = eglGetCurrentDisplay(); if (!plane(d, v->b[i].fd, 0x20203852 /* R8 */, c->m->sw, c->m->sh, c->stride, 0, &v->ty[i], &v->iy[i]) || !plane(d, v->b[i].fd, 0x38385247 /* GR88 */, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &v->tuv[i], &v->iuv[i])) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Видеоядро не приняло буфер камеры"); return FALSE; } }
 	static const float R[2][3][6] = { { { 1,0, 0,1, 0,0 }, { 0,-1, 1,0, 0,1 }, { -1,0, 0,-1, 1,1 } }, { { -1,0, 0,1, 1,0 }, { 0,-1, -1,0, 1,1 }, { 1,0, 0,-1, 0,1 } } };
-	glUseProgram(v->prog); glBindVertexArray(v->vao); glBindTexture(GL_TEXTURE_2D, v->ty[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, v->tuv[i]);
+	/* where a point of the screen was in the last picture: the view itself moved from `was` to `at` */
+	const float *M = R[c->m->front][CLAMP(rot, 0, 2)], det = M[0] * M[3] - M[2] * M[1], dz = v->was[2] - at[2]; float back[6], f[3][2]; gboolean fresh = ppp_past_begin(c, w, h) || c->hrot != rot || v->waslevel != v->level;
+	for (int k = 0; k < 3; k++) {
+		float x = k == 0, y = k == 1, ox = (M[0] * x + M[2] * y + M[4] - .5f) * wp.win[0], oy = (M[1] * x + M[3] * y + M[5] - .5f) * wp.win[1], a = (cosf(dz) * ox - sinf(dz) * oy + v->was[0] - at[0]) / wp.win[0] + .5f - M[4], b = (sinf(dz) * ox + cosf(dz) * oy + v->was[1] - at[1]) / wp.win[1] + .5f - M[5];
+		f[k][0] = (M[3] * a - M[2] * b) / det; f[k][1] = (-M[1] * a + M[0] * b) / det;
+	}
+	for (int k = 0; k < 2; k++) { back[k] = f[0][k] - f[2][k]; back[2 + k] = f[1][k] - f[2][k]; back[4 + k] = f[2][k]; }
+	memcpy(v->was, at, sizeof at); v->waslevel = v->level; c->hrot = rot; glActiveTexture(GL_TEXTURE0);
+	glUseProgram(v->prog); glUniform1i(glGetUniformLocation(v->prog, "before"), 3); glUniform1f(glGetUniformLocation(v->prog, "fresh"), fresh ? 1 : .25f); glUniform1f(glGetUniformLocation(v->prog, "tol"), .015f + .014f * sqrtf(gain)); glUniformMatrix3x2fv(glGetUniformLocation(v->prog, "back"), 1, GL_FALSE, back);
+	glBindVertexArray(v->vao); glBindTexture(GL_TEXTURE_2D, v->ty[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, v->tuv[i]);
 	glUniform1i(glGetUniformLocation(v->prog, "ty"), 0); glUniform1i(glGetUniformLocation(v->prog, "tuv"), 1); glUniformMatrix3x2fv(glGetUniformLocation(v->prog, "map"), 1, GL_FALSE, R[c->m->front][CLAMP(rot, 0, 2)]); warp_uniforms(v->prog, c, &wp);
-	glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDrawArrays(GL_TRIANGLES, 0, 3); glBindVertexArray(0); glUseProgram(0); glActiveTexture(GL_TEXTURE0); return TRUE;
+	glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDrawArrays(GL_TRIANGLES, 0, 3); ppp_past_end(c, w, h); glBindVertexArray(0); glUseProgram(0); glActiveTexture(GL_TEXTURE0); return TRUE;
 }
 void ppp_video_release_gl(PppCamera *c)
 {
-	Video *v = c->v; if (!v || !v->gl) return; EGLDisplay d = eglGetCurrentDisplay(); for (int i = 0; i < NB; i++) { if (v->ty[i]) { glDeleteTextures(1, &v->ty[i]); glDeleteTextures(1, &v->tuv[i]); eglDestroyImageKHR(d, v->iy[i]); eglDestroyImageKHR(d, v->iuv[i]); } v->ty[i] = v->tuv[i] = 0; } glDeleteProgram(v->prog); glDeleteVertexArrays(1, &v->vao); v->gl = FALSE;
+	Video *v = c->v; if (!v || !v->gl) return; ppp_past_free(c); EGLDisplay d = eglGetCurrentDisplay(); for (int i = 0; i < NB; i++) { if (v->ty[i]) { glDeleteTextures(1, &v->ty[i]); glDeleteTextures(1, &v->tuv[i]); eglDestroyImageKHR(d, v->iy[i]); eglDestroyImageKHR(d, v->iuv[i]); } v->ty[i] = v->tuv[i] = 0; } glDeleteProgram(v->prog); glDeleteVertexArrays(1, &v->vao); v->gl = FALSE;
 }
 void ppp_video_free(PppCamera *c)
 {

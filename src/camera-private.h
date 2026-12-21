@@ -52,14 +52,14 @@ struct _PppCamera {
 	float us, gain, tus, tgain, tev; int settle;       /* exposure now, and frames until it is on the sensor */
 	float mean, level;                            /* brightness of the newest frame, and its slow average */ float rg, bg, white;                          /* light estimate, 97th percentile for display */
 	float roix, roiy; gboolean tapped; gint64 tap_until;
-	PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float sbest; int sbestpos; float pd, pdconf;
+	PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[8]; float pd, pdconf;
 	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain;
 	guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
 	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev;
 	int steadiness;
 	PppQuick quick; gpointer quick_data;
 	/* GL */
-	guint hist[2], hfb[2]; int hw, hh, hnow, hrot; float hzoom; guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
+	int drawn; gint64 drawn_at; guint hist[2], hfb[2]; int hw, hh, hnow, hrot, screen; float hmap[6], hpx, hpy; guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
 };
 
 
@@ -72,6 +72,9 @@ void ppp_program(PppCamera *c, float ev, float tmax, float *us, float *gain);
 float ppp_slide(const guint16 *a, const guint16 *b, int n, int range, int *sure);
 void ppp_lens(PppCamera *c, int pos);
 guint ppp_program_gl(const char *vs, const char *fs, GError **error);
+gboolean ppp_past_begin(PppCamera *c, int w, int h);
+void ppp_past_end(PppCamera *c, int w, int h);
+void ppp_past_free(PppCamera *c);
 extern const char *PPP_VS;
 /* video.c */
 gboolean ppp_video_start(PppCamera *c, GError **error);
