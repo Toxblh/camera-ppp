@@ -201,8 +201,40 @@ static void warp_uniforms(guint p, const PppCamera *c, const Warp *w)
 	glUniform3fv(glGetUniformLocation(p, "pa"), 1, w->a); glUniform3fv(glGetUniformLocation(p, "pb"), 1, w->b); glUniform3fv(glGetUniformLocation(p, "pc"), 1, w->c); glUniform2fv(glGetUniformLocation(p, "win"), 1, w->win); glUniform2f(glGetUniformLocation(p, "size"), c->m->sw, c->m->sh); glUniform1f(glGetUniformLocation(p, "rho"), c->v->rho);
 }
 static gboolean plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride, int off, guint *t, EGLImage *im);
-static const char *NFS = "#version 300 es\nprecision highp float;out vec4 o;uniform sampler2D ty,tuv;uniform bool chroma;uniform vec2 full;" WARP_GLSL
-	"void main(){vec2 s=at(gl_FragCoord.xy/full);o=chroma?vec4(texture(tuv,s).rg,0.,1.):vec4(texture(ty,s).r,0.,0.,1.);}";
+/* The film also remembers. The film frame before this one, still lying in its encoder buffer, is moved to where this one
+ * looks and mixed in wherever both show the same: three quarters of it, which takes some 5 to 7 dB of noise away. First pass,
+ * half size: colour, and how much the past may be trusted, judged by averages against the noise expected at that brightness.
+ * Second pass: brightness. The past is read with plain interpolation: a Catmull-Rom filter keeps a little more of the finest
+ * detail (error 2.6 instead of 2.9 of 5.4, tools/film-bench.c) but takes twice as long, and heat costs more than that. */
+#define KEEP .75f
+#define CLEAN (1.2f / 255)       /* in good light there is nothing to clean: no filter, less heat */
+/* The camera's pose changes slowly down the rows: it is worked out at the corners of 32 stripes, not for every pixel. */
+#define STRIPES 32
+static const char *FVS = "#version 300 es\nprecision highp float;out vec2 u,s,h;uniform vec3 mr,mt;" WARP_GLSL
+	"void main(){u=vec2(gl_VertexID&1,float(gl_InstanceID+(gl_VertexID>>1))/32.);s=at(u);vec2 o=(u-.5)*win;h=vec2(mr.x*o.x-mr.y*o.y+mt.x,mr.y*o.x+mr.x*o.y+mt.y)/win+.5;gl_Position=vec4(u*2.-1.,0.,1.);}";
+#define TRUST "#version 300 es\nprecision mediump float;in highp vec2 u,s,h;uniform sampler2D ty,tuv,py,puv,trust;uniform highp vec2 full,win,size;uniform float keep;uniform float sn[9];layout(location=0) out vec4 o;"
+static const char *CFS = TRUST "layout(location=1) out vec4 t;"
+	"void main(){vec2 c=texture(tuv,s).rg;t=vec4(0.);o=vec4(c,0.,1.);if(keep<=0.||h!=clamp(h,0.,1.))return;highp vec2 e=.75/full,k=e*win/size,f=vec2(e.x,-e.y),g=vec2(k.x,-k.y);"
+	"float a=texture(ty,s+k).r+texture(ty,s-k).r+texture(ty,s+g).r+texture(ty,s-g).r,b=texture(py,h+e).r+texture(py,h-e).r+texture(py,h+f).r+texture(py,h-f).r;"
+	"vec2 q=texture(puv,h).rg,z=abs(c-q);float i=min(a*2.,7.99);int n=int(i);float v=mix(sn[n],sn[n+1],i-float(n));"
+	"float d=max(abs(a-b)*.25,max(z.x,z.y)*.5)/v,w=keep*clamp((1.2-d)/.8,0.,1.);t=vec4(w);o=vec4(mix(c,q,w),0.,1.);}";
+static const char *YFS = TRUST
+	"void main(){float y=texture(ty,s).r;if(keep>0.){float w=texture(trust,u).r;"
+	"y=mix(y,texture(py,h).r,w);}"
+	"o=vec4(y,0.,0.,1.);}";
+/* where the film frame before looked: turn and shift from this frame's film to it, canvas px. P: camera path, S: film path */
+static void past(const float P[3], const float S[3], const float P0[3], const float S0[3], gboolean steady, float r[3], float t[3])
+{
+	float q[3], q0[3], d[3]; for (int a = 0; a < 3; a++) { d[a] = P[a] - P0[a]; q[a] = steady ? P[a] - S[a] : 0; q0[a] = steady ? P0[a] - S0[a] : 0; }
+	float a = q[2] - d[2] - q0[2], x = q[0] - d[0], y = q[1] - d[1], c = cosf(d[2]), s = sinf(d[2]), u = c * x + s * y - q0[0], w = c * y - s * x - q0[1]; c = cosf(q0[2]); s = sinf(q0[2]);
+	r[0] = cosf(a); r[1] = sinf(a); r[2] = 0; t[0] = c * u + s * w; t[1] = c * w - s * u; t[2] = 0;
+}
+/* the noise of film brightness at nine levels, 0..1: the sensor's, through the tone curve. ROUGH: what the ISP leaves of it */
+#define ROUGH .5f
+static void grain(const PppCamera *c, float gain, float sn[9])
+{
+	const float *l = c->v->linf; for (int k = 0; k < 9; k++) { int i = CLAMP(k * 32, 20, 230); float x = l[i], slope = 8 / 255.f / MAX(l[i + 4] - l[i - 4], 1e-5f); sn[k] = MAX(ROUGH * slope * sqrtf(.172f * gain * x * 239 + NOISE_FLOOR(c, gain)) / 239, .6f / 255); }
+}
 /* The H.264 encoder, driven directly. The GPU draws into its input buffers, nothing is copied. */
 #define NF 6
 #define NC 6
@@ -242,25 +274,32 @@ static void enc_drain(Encoder *e, GstAppSrc *src, int ms)
 		enc_queue_coded(e, b.index);
 	}
 }
-typedef struct { int buf; Warp w; gint64 ts; gboolean last; } Job;
+typedef struct { int buf; Warp w; float P[3], S[3], gain; gint64 ts; gboolean last; } Job;
 static gpointer film(gpointer p)
 {
 	PppCamera *c = p; Video *v = c->v; EGLDisplay d = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL); eglInitialize(d, NULL, NULL); eglBindAPI(EGL_OPENGL_ES_API);
 	EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE }; EGLContext cx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ca); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, cx);
-	GError *e = NULL; guint prog = ppp_program_gl(PPP_VS, NFS, &e), vao, fb[NF][2] = { { 0 } }, tg[NF][2] = { { 0 } }, ty[NB] = { 0 }, tuv[NB] = { 0 }; EGLImage iy[NB], iuv[NB], ig[NF][2]; Encoder *r = v->enc; v->enc = NULL; if (!prog) { g_warning("film: %s", e->message); g_clear_error(&e); }
-	glGenVertexArrays(1, &vao); glBindVertexArray(vao); glUseProgram(prog); glUniform1i(glGetUniformLocation(prog, "ty"), 0); glUniform1i(glGetUniformLocation(prog, "tuv"), 1); double busy = 0;
-	gboolean ready = prog && r; for (int i = 0; i < NF && ready; i++) for (int k = 0; k < 2; k++) {
+	GError *e = NULL; guint cp = ppp_program_gl(FVS, CFS, &e), yp = cp ? ppp_program_gl(FVS, YFS, &e) : 0, trust, vao, fb[NF][2] = { { 0 } }, tg[NF][2] = { { 0 } }, ty[NB] = { 0 }, tuv[NB] = { 0 }; EGLImage iy[NB], iuv[NB], ig[NF][2]; Encoder *r = v->enc; v->enc = NULL; if (!yp) { g_warning("film: %s", e->message); g_clear_error(&e); }
+	glGenVertexArrays(1, &vao); glBindVertexArray(vao); double busy = 0; int old = -1; float P0[3], S0[3]; const char *kt = g_getenv("PPP_KEEP"); const float keep = kt ? g_ascii_strtod(kt, NULL) : KEEP;
+	for (int k = 0; k < 2; k++) { static const char *N[] = { "ty", "tuv", "py", "puv", "trust" }; guint p = k ? cp : yp; glUseProgram(p); for (int i = 0; i < 5; i++) glUniform1i(glGetUniformLocation(p, N[i]), i); glUniform2f(glGetUniformLocation(p, "full"), FW >> k, FH >> k); }
+	glGenTextures(1, &trust); glBindTexture(GL_TEXTURE_2D, trust); glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8, FW / 2, FH / 2); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	gboolean ready = yp && r; for (int i = 0; i < NF && ready; i++) for (int k = 0; k < 2; k++) {
 		ready = ready && plane(d, r->dma[i], k ? 0x38385247 : 0x20203852, FW >> k, FH >> k, r->stride, k ? r->stride * FH : 0, &tg[i][k], &ig[i][k]); if (!ready) break;
-		glGenFramebuffers(1, &fb[i][k]); glBindFramebuffer(GL_FRAMEBUFFER, fb[i][k]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tg[i][k], 0); ready = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; }
+		glGenFramebuffers(1, &fb[i][k]); glBindFramebuffer(GL_FRAMEBUFFER, fb[i][k]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tg[i][k], 0); if (k) { glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, trust, 0); glDrawBuffers(2, (GLenum[]) { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 }); } ready = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; }
 	if (!ready) g_warning("film: the GPU cannot draw into encoder memory");
 	for (;;) {
 		Job *j = g_async_queue_pop(v->jobs); if (j->last) { g_free(j); break; } int i = j->buf, o = 0; gint64 t0 = g_get_monotonic_time(); glActiveTexture(GL_TEXTURE0);
-		if (ready) for (int k = 0; k < 3; k++) { enc_drain(r, GST_APP_SRC(v->src), k ? 20 : 0); for (o = 0; o < NF && r->busy[o]; o++); if (o < NF) break; }
+		if (ready) for (int k = 0; k < 3; k++) { enc_drain(r, GST_APP_SRC(v->src), k ? 20 : 0); for (o = 0; o < NF && (r->busy[o] || o == old); o++); if (o < NF) break; }
 		gboolean ok = ready && o < NF && (ty[i] || (plane(d, v->b[i].fd, 0x20203852, c->m->sw, c->m->sh, c->stride, 0, &ty[i], &iy[i]) && plane(d, v->b[i].fd, 0x38385247, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &tuv[i], &iuv[i])));
 		GstClockTime base = gst_element_get_base_time(v->pipe), now = (GstClockTime) j->ts * 1000;
 		if (ok && base && now > base) {
-			glBindTexture(GL_TEXTURE_2D, ty[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, tuv[i]); warp_uniforms(prog, c, &j->w);
-			for (int k = 0; k < 2; k++) { glBindFramebuffer(GL_FRAMEBUFFER, fb[o][k]); glViewport(0, 0, FW >> k, FH >> k); glUniform1i(glGetUniformLocation(prog, "chroma"), k); glUniform2f(glGetUniformLocation(prog, "full"), FW >> k, FH >> k); glDrawArrays(GL_TRIANGLES, 0, 3); }
+			const guint in[5] = { ty[i], tuv[i], old < 0 ? 0 : tg[old][0], old < 0 ? 0 : tg[old][1], trust }; float r3[3] = { 1 }, t3[3] = { 0 }, sn[9]; grain(c, j->gain, sn); const gboolean clean = sn[4] < CLEAN || g_async_queue_length(v->jobs) > 2; /* too warm to keep up: rather a noisy frame than none */ if (old >= 0) past(j->P, j->S, P0, S0, v->level > 0, r3, t3);
+			for (int k = 1; k >= 0; k--) {
+				guint p = k ? cp : yp; glUseProgram(p); for (int q = 0; q < 5; q++) { glActiveTexture(GL_TEXTURE0 + q); glBindTexture(GL_TEXTURE_2D, k && q == 4 ? 0 : in[q]); } warp_uniforms(p, c, &j->w);
+				glUniform3fv(glGetUniformLocation(p, "mr"), 1, r3); glUniform3fv(glGetUniformLocation(p, "mt"), 1, t3); glUniform1f(glGetUniformLocation(p, "keep"), old < 0 || clean ? 0 : keep); glUniform1fv(glGetUniformLocation(p, "sn"), 9, sn);
+				glBindFramebuffer(GL_FRAMEBUFFER, fb[o][k]); glViewport(0, 0, FW >> k, FH >> k); glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, STRIPES);
+			}
+			old = o; memcpy(P0, j->P, sizeof P0); memcpy(S0, j->S, sizeof S0);
 			glFinish();
 			struct v4l2_plane q = { .bytesused = r->size, .length = r->size }; struct v4l2_buffer b = { .index = o, .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &q, .flags = V4L2_BUF_FLAG_TIMESTAMP_COPY }; b.timestamp.tv_sec = (now - base) / GST_SECOND; b.timestamp.tv_usec = (now - base) % GST_SECOND / 1000;
 			if (ioctl(r->fd, VIDIOC_QBUF, &b)) { if (!v->lost++) g_warning("encoder: %s", g_strerror(errno)); } else { r->busy[o] = TRUE; r->inside++; v->frames++; } busy += (g_get_monotonic_time() - t0) / 1e3;
@@ -277,9 +316,9 @@ static void feed(PppCamera *c)
 {
 	Video *v = c->v; int keep = v->stopping ? 0 : AHEAD;
 	while (v->nfifo > keep) {
-		int i = v->fifo[0]; memmove(v->fifo, v->fifo + 1, --v->nfifo * sizeof *v->fifo); guint n = v->b[i].n; Job *j = g_new0(Job, 1); float S[3]; j->buf = i; j->ts = v->stamp[n % HIST];
+		int i = v->fifo[0]; memmove(v->fifo, v->fifo + 1, --v->nfifo * sizeof *v->fifo); guint n = v->b[i].n; Job *j = g_new0(Job, 1); float S[3]; j->buf = i; j->ts = v->stamp[n % HIST]; j->gain = c->gain;
 		if (g_async_queue_length(v->jobs) > 4) { v->lost++; give(c, i); g_free(j); continue; }
-		smooth(c, n, v->n > HIST - 4 ? v->n - (HIST - 4) : 0, v->n, S); warp(c, n, S, n < v->n, &j->w); g_async_queue_push(v->jobs, j);
+		smooth(c, n, v->n > HIST - 4 ? v->n - (HIST - 4) : 0, v->n, S); warp(c, n, S, n < v->n, &j->w); memcpy(j->P, v->path[n % HIST], sizeof j->P); memcpy(j->S, S, sizeof S); g_async_queue_push(v->jobs, j);
 	}
 	if (v->stopping) { Job *j = g_new0(Job, 1); j->last = TRUE; g_async_queue_push(v->jobs, j); v->stopping = FALSE; v->filmer = NULL; }
 }
