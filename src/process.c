@@ -39,15 +39,13 @@
 /* Single-sample variance in legacy DN, before shading and white balance.
  * The public coefficient is the one for current native captures. */
 #define NOISE_A .045f
-static inline void noise_params(float gain, int wide, float *shot, float *read)
+static int g_plain;   /* the sensor's pixel filter is off (driver/): twice the noise, but white, and no tint in the dark */
+static void set_plain(int on) { g_plain = on; }
+static inline void noise_params(float gain, int wide, int plain, float *shot, float *read)
 {
 	(void)wide;
-#ifdef RAWNOISE   /* measured with that filter off */
-	*shot = .0875f*gain; *read = .04f + .024f*gain*gain;
-#else
-	*shot = NOISE_A*gain;
-	*read = .3f + .015f*gain*gain;
-#endif
+	if (plain) { *shot = .0875f*gain; *read = .04f + .024f*gain*gain; }
+	else { *shot = NOISE_A*gain; *read = .3f + .015f*gain*gain; }
 }
 /* The sensor's own pixel filter (register 0x5000, on in the driver) smears noise along the rows: neighbours of a colour agree by
  * .2, so averaging a few of them helps less than for white noise, and in the dark nearly all of it is read noise. */
@@ -78,8 +76,10 @@ static inline void noise_params(float gain, int wide, float *shot, float *read)
  * byte stream lost ~1.5 codes to truncation before black subtraction. */
 #define BLACK10 64.4f
 #define NOISE_A .172f
-static inline void noise_params(float gain, int wide, float *shot, float *read)
+static void set_plain(int on) { (void) on; }
+static inline void noise_params(float gain, int wide, int plain, float *shot, float *read)
 {
+	(void) plain;
 	/* The older, digitally amplified byte recordings have a higher floor. */
 	*shot = (wide ? NOISE_A : .170f)*gain;
 	*read = wide ? .04f + .105f*gain*gain : .2f*gain*gain;
@@ -230,7 +230,8 @@ static void black_sites(float gain, float o[4])
 {
 #ifdef PPP_FRONT
 	/* falls instead, green most; there at once after a change of gain */
-	static const float at[4][5] = { { 1, .1f, .2f, .2f, .3f }, { 4, -.3f, -.15f, -.15f, -.28f }, { 8, -1.43f, -2.15f, -1.87f, -.95f }, { 16, -2.4f, -4.1f, -3.7f, -1.5f } };
+	static const float filtered[4][5] = { { 1, .1f, .2f, .2f, .3f }, { 4, -.3f, -.15f, -.15f, -.28f }, { 8, -1.43f, -2.15f, -1.87f, -.95f }, { 16, -2.4f, -4.1f, -3.7f, -1.5f } };
+	static const float open[4][5] = { { 1, .13f, .24f, -.07f, -.02f }, { 4, -.24f, -.28f, -.72f, -.84f }, { 8, -1.05f, -1.66f, -2.84f, -1.21f }, { 16, -1.67f, -2.94f, -5.31f, -2.13f } }; const float (*at)[5] = g_plain ? open : filtered;
 	int k = 0; while (k < 2 && gain > at[k+1][0]) k++; const float t = CLAMP((gain - at[k][0]) / (at[k+1][0] - at[k][0]), 0.f, 1.f); for (int i = 0; i < 4; i++) o[i] = at[k][i+1] + t * (at[k+1][i+1] - at[k][i+1]);
 #else
 	static const float at[5][2] = { { 1, .27f }, { 4, 1.3f }, { 8, 1.5f }, { 14, .5f }, { 16, .5f } }; float b = at[0][1];
@@ -1131,7 +1132,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 	if (!j) return -1;
 	atomic_init(&j->failed,0);
 	j->n = n; j->wide = shot->bits == 10; j->black = j->wide ? BLACK10*.25f : BLACK;
-	j->raw = frames; noise_params(shot->gain,j->wide,&j->shot,&j->read); j->ev = exp2f(shot->ev); j->fine = shot->superres == 2; j->rgb = rgb; j->trust = malloc(sizeof *j->trust * n);
+	j->raw = frames; noise_params(shot->gain,j->wide,shot->plain,&j->shot,&j->read); j->ev = exp2f(shot->ev); j->fine = shot->superres == 2; j->rgb = rgb; j->trust = malloc(sizeof *j->trust * n);
 	if (!j->trust) goto done;
 	for (int i = 0; i <= 4096; i++) { float v = i / 4095.f; v = MIN(v * v, 1.f); g_srgb[i] = (v <= .0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - .055f) * 255 + .5f; }
 	par(n, prep, j);
@@ -1181,4 +1182,4 @@ const PppEngine ppp_front
 #else
 const PppEngine ppp_rear
 #endif
-	= { W, H, PPP_OUT_W, PPP_OUT_H, develop, estimate_light, light_from_cells, color, lens_table, { .734f, .411f }, set_defects, BLACK, NOISE_A, BLACK10, scene, black_sites };
+	= { W, H, PPP_OUT_W, PPP_OUT_H, develop, estimate_light, light_from_cells, color, lens_table, { .734f, .411f }, set_defects, BLACK, NOISE_A, BLACK10, scene, black_sites, set_plain };

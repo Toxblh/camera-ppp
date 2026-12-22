@@ -344,7 +344,7 @@ static void calibrate(Shot *s)
 }
 static void work(gpointer p, gpointer data)
 {
-	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain, s->rg, s->bg, s->ev, s->zoom >= 1.95 ? 2 : 0, 10 }; PppReport r = { 0 };
+	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain, s->rg, s->bg, s->ev, s->zoom >= 1.95 ? 2 : 0, 10, s->plain }; PppReport r = { 0 };
 	if (s->raw) { /* the burst itself, for tools/develop and the lab scripts */
 		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\n", s->us, s->gain, s->n); g_file_set_contents(m, t, -1, NULL);
 		for (int i = 0; i < s->n; i++) { g_autofree char *q = g_strdup_printf("%s/00-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[i], e->w * 2, e->h, f); fclose(f); } }
@@ -441,7 +441,7 @@ static gpointer astro_run(gpointer p)
 }
 void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, gboolean raw, PppDone done, gpointer data)
 {
-	Shot *s = g_new0(Shot, 1); s->m = c->m; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending);
+	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending);
 	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom;
 	if (mode == PPP_MODE_PHOTO && c->want && !c->want->fixed && !c->failure) { /* a second tap while the first burst is still coming in: next in line */
 		s->mb = (s->zoom >= 1.95 ? HOLD : BURST) * ((c->m->eng->w * c->m->eng->h) >> 19); s->target = s->zoom >= 1.95 ? HOLD : BURST; Shot *l = c->want; int k = 0; while (l->next) { l = l->next; k++; }
@@ -487,7 +487,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 
 void ppp_camera_calibrate(PppCamera *c, PppDone done, gpointer data)
 {
-	Shot *s = g_new0(Shot, 1); s->m = c->m; s->path = g_strdup(""); s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending); g_mutex_lock(&c->lock);
+	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(""); s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending); g_mutex_lock(&c->lock);
 	if (c->video || c->failure || c->want || c->nfrozen) { s->error = g_strdup("Камера занята"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
 	s->dark = s->fixed = TRUE; s->target = 24; c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, 100000, 1); c->want = s; c->wskip = 2; g_mutex_unlock(&c->lock);
 }
@@ -590,7 +590,7 @@ gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
 	float m[9], wb[3]; c->m->eng->color(rg, bg, m, wb);
 	glUseProgram(c->prog); glBindVertexArray(c->vao); glBindTexture(GL_TEXTURE_2D, c->tex[i]); glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, c->lens); glActiveTexture(GL_TEXTURE2); look_for(c, m);
 #define U(n) glGetUniformLocation(c->prog, n)
-	glUniform2f(U("texel"), 1.f / c->w, 1.f / c->h); glUniform2f(U("noise"), c->m->eng->noise * gain, .04f + .105f * gain * gain); glUniform1i(U("raw"), 0); glUniform1i(U("lens"), 1); glUniform1i(U("look"), 2); glUniform3fv(U("wb"), 1, wb); glUniform1f(U("k"), k); { float o[4]; c->m->eng->black_sites(gain, o); const float b8 = c->m->eng->black10 / 4 - .375f; /* the texture holds truncated 8 bits; order of textureGather */ glUniform4f(U("black"), b8 + o[2] / 4, b8 + o[3] / 4, b8 + o[1] / 4, b8 + o[0] / 4); }
+	glUniform2f(U("texel"), 1.f / c->w, 1.f / c->h); glUniform2f(U("noise"), c->m->eng->noise * (c->plain ? 2 : 1) * gain, .04f + .105f * gain * gain); glUniform1i(U("raw"), 0); glUniform1i(U("lens"), 1); glUniform1i(U("look"), 2); glUniform3fv(U("wb"), 1, wb); glUniform1f(U("k"), k); { float o[4]; c->m->eng->black_sites(gain, o); const float b8 = c->m->eng->black10 / 4 - .375f; /* the texture holds truncated 8 bits; order of textureGather */ glUniform4f(U("black"), b8 + o[2] / 4, b8 + o[3] / 4, b8 + o[1] / 4, b8 + o[0] / 4); }
 	glUniformMatrix3x2fv(U("map"), 1, GL_FALSE, map); glUniform2f(U("size"), c->m->eng->w, c->m->eng->h); float cut = (c->m->eng->w - c->m->eng->out_w) / 2; glUniform2f(U("off"), cut, cut); glUniform2i(U("org"), c->m->ox, c->m->oy);
 	glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDrawArrays(GL_TRIANGLES, 0, 3);
 	GLint shown = 0, kind = 0; glBindFramebuffer(GL_FRAMEBUFFER, screen); glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &kind); if (kind == GL_TEXTURE) glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &shown);
@@ -638,6 +638,8 @@ PppCamera *ppp_camera_new(gboolean front, gboolean video, GError **error)
 	if (!ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }
 	struct v4l2_ext_control x = { .id = V4L2_CID_PIXEL_RATE }; struct v4l2_ext_controls xs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &x };
 	c->line_us = !ioctl(c->sfd, VIDIOC_G_EXT_CTRLS, &xs) && x.value64 ? (c->w + ppp_get_ctrl(c->sfd, V4L2_CID_HBLANK)) * 1e6 / x.value64 : 10.519;
+	/* The front sensor smears lone pixels together, at high gain nearly all. Photos do better without; video keeps it, the ISP has nothing as good. */
+	c->plain = c->m->front && !video && !g_getenv("PPP_FILTER") && !ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 0); if (c->m->front && !c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1); c->m->eng->plain(c->plain); if (c->plain) g_message("front: the sensor's pixel filter is off");
 	c->tmax = 20000; c->tev = 120000; ppp_expose(c, 20000, 6); c->us = c->tus; c->gain = c->tgain; if (c->lfd >= 0) ppp_lens(c, last_focus);
 	if (video ? !ppp_video_start(c, error) : !stream(c, error)) { ppp_camera_free(c); return NULL; }
 	c->slope = PD_STEP; c->fstate = c->lfd >= 0 && !video ? PPP_FOCUS_SEEKING : PPP_FOCUS_IDLE; c->fwait = c->lfd >= 0 ? 8 : 0; c->thread = g_thread_new("camera", video ? ppp_video_run : run, c); return c;
@@ -651,6 +653,7 @@ void ppp_camera_free(PppCamera *c)
 	if (c->lfd >= 0) last_focus = c->fpos; ppp_video_free(c);
 	int t = CAPTURE; if (c->vfd >= 0) ioctl(c->vfd, VIDIOC_STREAMOFF, &t);
 	for (int i = 0; i < NBUF; i++) { if (c->b[i].map) munmap(c->b[i].map, c->b[i].len); if (c->b[i].fd >= 0) close(c->b[i].fd); }
+	if (c->plain) ppp_set_ctrl(c->sfd, PPP_PIXEL_FILTER, 1);
 	if (c->sfd >= 0) ppp_set_ctrl(c->sfd, V4L2_CID_DIGITAL_GAIN, PPP_DIGITAL(c)); /* what other programs expect */
 	if (c->vfd >= 0) close(c->vfd); if (c->sfd >= 0) close(c->sfd); if (c->lfd >= 0) close(c->lfd); if (c->pfd >= 0) close(c->pfd);
 	g_free(c->failure); g_mutex_clear(&c->lock); g_mutex_clear(&c->vlock); g_free(c->said); g_free(c);

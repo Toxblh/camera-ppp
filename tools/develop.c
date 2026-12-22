@@ -22,7 +22,8 @@ int main(int c, char **v)
 #ifdef BITS
 	s.bits = ten ? 10 : 8;
 #endif
-	 PppReport r; if (getenv("EV")) ENGINE.scene(s.gain, atof(getenv("EV"))); /* EV: time x gain, us */ if (ENGINE.develop(f, n, &s, rgb, &r)) return 1;
+	 PppReport r; s.plain = getenv("PLAIN") != 0; ENGINE.plain(s.plain); /* PLAIN=1: front sensor's pixel filter off */
+ if (getenv("EV")) ENGINE.scene(s.gain, atof(getenv("EV"))); /* EV: time x gain, us */ if (ENGINE.develop(f, n, &s, rgb, &r)) return 1;
 	printf("used %d/%d ref %d shake %.1f px light %.3f %.3f | align %.0f merge %.0f finish %.0f total %.0f ms\n", r.used, n, r.reference, r.shake, r.wb_r, r.wb_b, r.ms_align, r.ms_merge, r.ms_finish, r.ms_total);
 	if (getenv("MAP") && r.gain) { FILE *g = fopen(getenv("MAP"), "wb"); fprintf(g, "P5 %d %d 255\n", r.gain_w, r.gain_h); fwrite(r.gain, r.gain_w, r.gain_h, g); fclose(g); printf("gain map up to %.2f stops\n", r.gain_max); } /* MAP=file.pgm: the HDR gain map */
 	FILE *o = fopen(v[2], "wb"); fprintf(o, "P6 %d %d 255\n", PPP_OUT_W, PPP_OUT_H); fwrite(rgb, 3, (size_t) PPP_OUT_W * PPP_OUT_H, o); fclose(o); return 0;

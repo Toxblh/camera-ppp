@@ -10,6 +10,7 @@ typedef struct {
 	double ev;              /* brightness, stops */
 	int superres;           /* 2: develop the middle half of the frame on a grid twice as fine */
 	int bits;               /* 0 or 8: uint8_t, 10: native uint16_t with bits 0..9 populated */
+	int plain;              /* front: taken with the sensor's pixel filter off */
 } PppShot;
 
 #define PPP_LIVE 3              /* bytes_per_sample for memory straight from the camera driver: high 8 bits first, low 2 on top of the second byte */
@@ -43,6 +44,7 @@ typedef struct {
 	float black10;          /* black level of 10-bit samples */
 	void (*scene)(float gain, float ev);             /* before estimate_light on live frames and light_from_cells: gain, and time x gain in us */
 	void (*black_sites)(float gain, float over[4]);  /* what each colour site (R G / G B) has over black10 at this gain, 10-bit units */
+	void (*plain)(int on);  /* front: the sensor's pixel filter is off, for black_sites */
 } PppEngine;
 extern const PppEngine ppp_rear, ppp_front;
 #ifdef __cplusplus

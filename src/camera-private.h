@@ -42,8 +42,9 @@ typedef struct {
 #define NOISE_FLOOR(c, g) ((c)->m->front ? .3f + .015f * (g) * (g) : .04f + .105f * (g) * (g))
 
 typedef struct { guint8 *map; size_t len; int fd; float us, gain; int focus; guint seq; gboolean steady; float mean; } Buf;
+#define PPP_PIXEL_FILTER (V4L2_CID_USER_BASE + 0x1f00)   /* front, only with the driver from driver/ */
 #define PATCHES (32 * 24)
-typedef struct Shot { guint8 *f[32]; int n, target; gboolean dark; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; int mb; float ref_ev, ref[32 * 24][4]; /* the viewfinder's light before the shot, see black_drift */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
+typedef struct Shot { guint8 *f[32]; int n, target; gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; int mb; float ref_ev, ref[32 * 24][4]; /* the viewfinder's light before the shot, see black_drift */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
 
 /* what the viewfinder needs of the newest frame, under a lock of its own */
 typedef struct { gboolean ok; int id; float gain, mean, level, white, rg, bg, step, px, py, sx, sy; } View;
@@ -51,7 +52,7 @@ typedef struct { gboolean ok; int id; float gain, mean, level, white, rg, bg, st
 struct _PppCamera {
 	float astro_m[9];        /* the colour matrix an astro shot was started with */
 	View view; GMutex vlock; gint shown; double progress; char *said;
-	const Model *m; int w, h; gboolean video; Video *v; int pfd;
+	const Model *m; int w, h; gboolean video, plain; /* the sensor's pixel filter is off */ Video *v; int pfd;
 	int vfd, sfd, lfd, stride; double line_us; Buf b[NBUF]; int nb;
 	GThread *thread; GMutex lock; gint quit;
 	/* everything below is guarded by lock */
