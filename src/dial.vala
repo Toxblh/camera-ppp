@@ -4,7 +4,8 @@
  * value; press and hold, or a drag along the pill, opens the ruler and the same finger moves the
  * value from where it was (the finger need not be on the mark). Stops catch the mark and click.
  * The ruler closes by itself. Lying: along the lower edge, more to the right. Standing: along
- * the right edge, more upwards. Drawn with Cairo on its own small surface; nothing moves unless
+ * the right edge, more upwards. When the phone lies on its side and the screen has not turned, more
+ * is still upwards for the eye: see flipped. Drawn with Cairo on its own small surface; nothing moves unless
  * the finger does. */
 public class CameraPpp.Dial : Gtk.DrawingArea {
 	public delegate string Format (double value);
@@ -141,6 +142,14 @@ public class CameraPpp.Dial : Gtk.DrawingArea {
 		queue_resize ();
 	}
 
+	/* The screen's right side points down or to the left in the hand: the scale runs the other way. */
+	private bool flipped {
+		get {
+			var t = (turned % 360 + 360) % 360;
+			return !vertical && (t == 180 || t == 270);
+		}
+	}
+
 	private int along () {
 		return vertical ? get_height () : get_width ();
 	}
@@ -154,12 +163,12 @@ public class CameraPpp.Dial : Gtk.DrawingArea {
 	}
 
 	private void where (double x, double y, out double a, out double c) {
-		a = vertical ? get_height () - y : x;
+		a = vertical ? get_height () - y : flipped ? get_width () - x : x;
 		c = vertical ? get_width () - x : get_height () - y;
 	}
 
 	private void spot (double a, double c, out double x, out double y) {
-		x = vertical ? get_width () - c : a;
+		x = vertical ? get_width () - c : flipped ? get_width () - a : a;
 		y = vertical ? get_height () - a : get_height () - c;
 	}
 
@@ -219,7 +228,7 @@ public class CameraPpp.Dial : Gtk.DrawingArea {
 	}
 
 	private void on_update (double dx, double dy) {
-		travel = vertical ? -dy : dx;
+		travel = vertical ? -dy : flipped ? -dx : dx;
 		if (!sliding) {
 			if (Math.fabs (travel) < 9)
 				return;
