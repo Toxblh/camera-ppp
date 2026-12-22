@@ -2,9 +2,11 @@
 
 Camera for the PinePhone Pro (and only for it): Vala and libadwaita on top of a small C engine. No libcamera.
 
-<img src="docs/viewfinder.jpg" width="270" align="right" alt="Viewfinder: zoom, modes, shutter, last photo, camera switch">
+![Photo, the zoom ruler, a night shot being taken, video being recorded](docs/interface.jpg)
+The interface, with a [CC0 picture](https://commons.wikimedia.org/wiki/File:Common_Jezebel_Delias_eucharis_by_kadavoor_3.jpg) by Jeevan Jose in place of the camera's (`tools/ui-shots.sh`).
 
-- Photos from 8 to 16 merged RAW frames, 12.4 MP rear and 7.7 MP front; Night and Tripod modes
+- Photos from 8 to 16 merged RAW frames, 12.4 MP rear and 7.7 MP front; Night, Tripod and Stars modes, HDR photos (gain map)
+- In the dark the photo mode takes a night shot by itself, and measures the true black with frames without light
 - Phase-detection autofocus, tap to focus, brightness slider, zoom
 - 1080p30 H.264 video with sound and three levels of electronic stabilisation
 - Sensor calibration: cover the lens, the app finds the defective pixels of your phone
@@ -24,10 +26,10 @@ Crops at full size, same burst, same developing: lamp light, 1/17 s, ISO 400, ph
 | Rolling shutter wobble, same test | 2.24 px | 0.84 px standard, 0.77 px strong |
 
 ## Install
-Take `camera-ppp-1.0.0-aarch64.tar.gz` from the releases:
+Take `camera-ppp-1.1.0-aarch64.tar.gz` from the releases:
 
 ```sh
-tar xf camera-ppp-1.0.0-aarch64.tar.gz && cd camera-ppp-1.0.0 && ./install.sh   # into ~/.local
+tar xf camera-ppp-1.1.0-aarch64.tar.gz && cd camera-ppp-1.1.0 && ./install.sh   # into ~/.local
 ```
 
 It is built on ALT Linux p11 and needs GTK 4.12+, libadwaita 1.4+, libepoxy, libjpeg-turbo, GStreamer 1.x with
@@ -44,7 +46,7 @@ Run Settings, "Калибровка матрицы" once for each camera: the bu
 - **Photo**: full RAW stream (rear 4208x3120 at 29 fps) into a ring of 24 buffers. The GPU reads the
   buffers directly for the viewfinder. The shutter takes 8 frames that are already in memory.
   `process.c` aligns them (tiles, affine plus local flow, sub-pixel), gathers the samples in the
-  reference view and develops the result. Night exposes 14 new frames, Tripod 16 at low gain.
+  reference view and develops the result. Night exposes 14 to 20 new frames, Tripod 16 at low gain.
 - **Video**: the hardware ISP develops (`video.c` programs it), a 1920x1080 window moves inside a
   larger canvas against hand shake, the Hantro H.264 encoder (driven directly, the GPU draws into its buffers) writes 30 fps, sound is AAC.
 - **Focus**: rear phase pixels, 8 in every 32x32 cell. Contrast search as a fallback and in video.

@@ -3,6 +3,7 @@
 #include "camera.h"
 #include <epoxy/gl.h>
 #include <math.h>
+#include <stdio.h>
 struct _PppCamera { gboolean front, video; double zoom, ev, x, y; gint64 born, focused, shot, rec; int rot; double took; PppDone done; gpointer data; char *path; PppQuick quick; gpointer quick_data; };
 static gboolean finish(gpointer p) { PppCamera *c = p; if (c->done) c->done(c->path, NULL, c->took, 8, c->data); c->done = NULL; return G_SOURCE_REMOVE; }
 PppCamera *ppp_camera_new(gboolean front, gboolean video, GError **error) { (void) error; PppCamera *c = g_new0(PppCamera, 1); c->front = front; c->video = video; c->zoom = 1; c->x = c->y = .5; c->born = g_get_monotonic_time(); c->rec = -1; return c; }
@@ -15,9 +16,23 @@ static void box(int w, int h, double z, double x, double y, double s, float r, f
 	int x0 = w / 2 + (x - s) * z * h, y0 = h / 2 + (y - s) * z * h, n = 2 * s * z * h; if (x0 + n < 0 || y0 + n < 0 || x0 > w || y0 > h) return;
 	glScissor(MAX(x0, 0), MAX(y0, 0), MIN(x0 + n, w) - MAX(x0, 0), MIN(y0 + n, h) - MAX(y0, 0)); glClearColor(r, g, b, 1); glClear(GL_COLOR_BUFFER_BIT);
 }
+/* PPP_UI_PICTURE: a P6 file to show instead of the drawn scene */
+static gboolean picture(int w, int h, double z)
+{
+	static GLuint fbo; static int pw, ph; static gboolean tried; GLint into; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &into);
+	if (!tried) {
+		tried = TRUE; const char *f = g_getenv("PPP_UI_PICTURE"); g_autofree char *d = NULL; gsize n; int at = 0;
+		if (!f || !g_file_get_contents(f, &d, &n, NULL) || sscanf(d, "P6 %d %d 255%n", &pw, &ph, &at) < 2 || n < at + 1 + (gsize) pw * ph * 3) return FALSE;
+		GLuint t; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t); glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pw, ph, 0, GL_RGB, GL_UNSIGNED_BYTE, d + at + 1); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+		glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo); glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0); glBindTexture(GL_TEXTURE_2D, 0);
+	}
+	if (!fbo) return FALSE;
+	double k = MIN((double) pw / w, (double) ph / h) / z; int cw = w * k, ch = h * k, x = (pw - cw) / 2, y = (ph - ch) / 2;
+	glDisable(GL_SCISSOR_TEST); glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo); glBlitFramebuffer(x, y + ch, x + cw, y, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR); glBindFramebuffer(GL_READ_FRAMEBUFFER, into); return TRUE;
+}
 gboolean ppp_camera_render(PppCamera *c, int w, int h, GError **error)
 {
-	(void) error; float k = exp2(c->ev) * (c->video ? .9f : 1); double z = c->video ? 1 : c->zoom; glViewport(0, 0, w, h); glDisable(GL_SCISSOR_TEST); glClearColor(.33f * k, .42f * k, .5f * k, 1); glClear(GL_COLOR_BUFFER_BIT); glEnable(GL_SCISSOR_TEST);
+	(void) error; float k = exp2(c->ev) * (c->video ? .9f : 1); double z = c->video ? 1 : c->zoom; if (picture(w, h, z)) return TRUE; glViewport(0, 0, w, h); glDisable(GL_SCISSOR_TEST); glClearColor(.33f * k, .42f * k, .5f * k, 1); glClear(GL_COLOR_BUFFER_BIT); glEnable(GL_SCISSOR_TEST);
 	box(w, h, z, 0, -.9, .65, .2f * k, .3f * k, .22f * k);                                /* ground */
 	for (int i = -3; i <= 3; i++) box(w, h, z, i * .22, -.12 + .03 * (i & 1), .07, (.5f + .1f * i) * k, .45f * k, (.55f - .1f * i) * k);
 	box(w, h, z, 0, .02, .1, .95f * k, .8f * k, .55f * k); box(w, h, z, 0, .02, .035, .15f * k, .15f * k, .2f * k);   /* the subject, in the middle */

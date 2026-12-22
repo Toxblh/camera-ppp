@@ -1,4 +1,4 @@
-project('camera-ppp', ['c', 'vala'], version: '1.0.0', license: 'GPL-3.0-or-later', meson_version: '>= 1.0',
+project('camera-ppp', ['c', 'vala'], version: '1.1.0', license: 'GPL-3.0-or-later', meson_version: '>= 1.0',
   default_options: ['buildtype=release', 'c_std=gnu11', 'warning_level=1'])
 cc = meson.get_compiler('c')
 gnome = import('gnome')

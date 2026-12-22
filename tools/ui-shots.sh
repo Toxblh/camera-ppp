@@ -1,6 +1,6 @@
 #!/bin/sh
 # on the computer: ui-shots.sh [OUT]: build the interface around a camera that is not there (tools/ui-fake.c) and save
-# pictures of it standing and lying, 360x720 logical. Needs valac, GTK 4, libadwaita, libepoxy; nothing of the engine.
+# (PPP_UI_PICTURE=FILE.ppm: with that picture in place of the drawn scene) pictures of it standing and lying, 360x720 logical. Needs valac, GTK 4, libadwaita, libepoxy; nothing of the engine.
 set -e; cd "$(dirname "$0")/.."; B=build-ui; O=$(mkdir -p "${1:-$B/shots}" && cd "${1:-$B/shots}" && pwd); mkdir -p $B
 glib-compile-resources --sourcedir=data --generate-source --target=$B/res.c data/camera-ppp.gresource.xml
 # the phone draws with GLES, a desktop may only have GL
