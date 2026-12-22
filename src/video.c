@@ -27,7 +27,7 @@ struct Video {
 	int dump, dumped; guint8 *shot[16]; /* experiment: full ISP frames for tools/isp-photo.c */
 	struct { guint8 *map; size_t len; int fd; guint n; } b[NB]; int nb, held[2], nheld;
 	/* camera path: x, y in canvas px, roll in radians; index is the frame number % HIST */
-	float path[HIST][3], soft[3]; gint64 stamp[HIST]; guint n; float rho; int level;
+	float path[HIST][3], soft[3]; gint64 stamp[HIST]; guint n; float rho; int level; float left_over; /* of the noise, for the film filter */
 	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; struct Encoder *enc; GThread *filmer, *film_thread;
 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
 	guint8 lin[256]; float linf[256];
@@ -127,13 +127,27 @@ gboolean ppp_video_start(PppCamera *c, GError **error)
 typedef struct { float a[3], b[3], c[3], win[2]; } Warp;       /* camera against film before, at and after the frame; window, canvas px */
 static const float CROP[3] = { 1, .90f, .80f };                /* part of the canvas that is filmed: off, standard, strong */
 
+/* the sensor's noise at film brightness i, of 255 */
+static float rough(const PppCamera *c, float gain, int i)
+{
+	const float *l = c->v->linf; i = CLAMP(i, 20, 230); return 8 / MAX(l[i + 4] - l[i - 4], 1e-5f) * sqrtf(c->m->eng->noise * gain * l[i] * 239 + NOISE_FLOOR(c, gain)) / 239;
+}
+/* How much of that is left in averages of 4x4 pixels depends on the ISP, the scaler and the sensor's own filter: it is measured.
+ * The middle one of many differences between two frames, so people walking by do not count. 2.1: to the scale the film filter wants */
+static void leftover(PppCamera *c, const guint8 *p, const guint8 *q, int w, int h, const float d[3])
+{
+	Video *v = c->v; int hist[256] = { 0 }, n = 0, a = 0, k = 0; const int dx = lrintf(d[0] / 4), dy = lrintf(d[1] / 4); float inv[256]; for (int i = 0; i < 256; i++) inv[i] = 100 / rough(c, c->gain, i);
+	for (int y = MAX(4, 4 - dy); y < MIN(h, h - dy) - 4; y += 8) for (int x = MAX(4, 4 - dx); x < MIN(w, w - dx) - 4; x += 8) { int o = p[y * w + x], e = ABS(q[(y + dy) * w + x + dx] - o); if (o < 20 || o > 230) continue; int b = e * inv[o]; hist[MIN(b, 255)]++; n++; }
+	if (n < 200) return; while (k < 255 && (a += hist[k]) < n / 2) k++;
+	float now = CLAMP((k + .5f) / 100 * 1.4826f * 2.1f, .1f, 1.2f); v->left_over += (v->left_over ? .1f : 1) * (now - v->left_over);
+}
 /* shift and roll of the picture since the last frame */
 static void steady(PppCamera *c, const guint8 *y, int stride)
 {
 	Video *v = c->v; const int W4 = c->m->sw / 4, H4 = c->m->sh / 4, W8 = W4 / 2, H8 = H4 / 2; guint8 row[4352]; int cur = v->n & 1; guint8 *q4 = v->lum[cur][0], *q8 = v->lum[cur][1], *p4 = v->lum[!cur][0], *p8 = v->lum[!cur][1];
 	for (int j = 0; j < H4; j++) { memcpy(row, y + (size_t) (j * 4 + 1) * stride, W4 * 4); guint8 *o = q4 + j * W4; for (int i = 0; i < W4; i++) o[i] = (row[4 * i] + row[4 * i + 1] + row[4 * i + 2] + row[4 * i + 3] + 2) >> 2; }
 	for (int j = 0; j < H8; j++) { const guint8 *s = q4 + 2 * j * W4, *t = s + W4; guint8 *o = q8 + j * W8; for (int i = 0; i < W8; i++) o[i] = (s[2 * i] + s[2 * i + 1] + t[2 * i] + t[2 * i + 1] + 2) >> 2; }
-	guint n = ++v->n; float d[3] = { 0 }; if (v->pvalid) steady_motion(p4, p8, q4, q8, W4, H4, v->vel, d);
+	guint n = ++v->n; float d[3] = { 0 }; if (v->pvalid) { steady_motion(p4, p8, q4, q8, W4, H4, v->vel, d); leftover(c, p4, q4, W4, H4, d); }
 	v->pvalid = TRUE; const float *old = v->path[(n - 1) % HIST]; float *P = v->path[n % HIST]; for (int a = 0; a < 3; a++) { v->vel[a] = d[a]; P[a] = old[a] + d[a]; }
 	c->speed += .2f * (hypotf(d[0], d[1]) / 33 - c->speed);
 }
@@ -229,11 +243,11 @@ static void past(const float P[3], const float S[3], const float P0[3], const fl
 	float a = q[2] - d[2] - q0[2], x = q[0] - d[0], y = q[1] - d[1], c = cosf(d[2]), s = sinf(d[2]), u = c * x + s * y - q0[0], w = c * y - s * x - q0[1]; c = cosf(q0[2]); s = sinf(q0[2]);
 	r[0] = cosf(a); r[1] = sinf(a); r[2] = 0; t[0] = c * u + s * w; t[1] = c * w - s * u; t[2] = 0;
 }
-/* the noise of film brightness at nine levels, 0..1: the sensor's, through the tone curve. ROUGH: what the ISP leaves of it */
-#define ROUGH .5f
-static void grain(const PppCamera *c, float gain, float sn[9])
+/* What noise makes of averages at nine levels of film brightness, 0..1: the sensor's own, through the tone curve, times what is
+ * left of it here, see leftover() */
+static void grain(const PppCamera *c, float gain, float left, float sn[9])
 {
-	const float *l = c->v->linf; for (int k = 0; k < 9; k++) { int i = CLAMP(k * 32, 20, 230); float x = l[i], slope = 8 / 255.f / MAX(l[i + 4] - l[i - 4], 1e-5f); sn[k] = MAX(ROUGH * slope * sqrtf(.172f * gain * x * 239 + NOISE_FLOOR(c, gain)) / 239, .6f / 255); }
+	for (int k = 0; k < 9; k++) sn[k] = MAX(left * rough(c, gain, CLAMP(k * 32, 20, 230)), .6f) / 255;
 }
 /* The H.264 encoder, driven directly. The GPU draws into its input buffers, nothing is copied. */
 #define NF 6
@@ -274,7 +288,7 @@ static void enc_drain(Encoder *e, GstAppSrc *src, int ms)
 		enc_queue_coded(e, b.index);
 	}
 }
-typedef struct { int buf; Warp w; float P[3], S[3], gain; gint64 ts; gboolean last; } Job;
+typedef struct { int buf; Warp w; float P[3], S[3], gain, left; gint64 ts; gboolean last; } Job;
 static gpointer film(gpointer p)
 {
 	PppCamera *c = p; Video *v = c->v; EGLDisplay d = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL); eglInitialize(d, NULL, NULL); eglBindAPI(EGL_OPENGL_ES_API);
@@ -293,7 +307,7 @@ static gpointer film(gpointer p)
 		gboolean ok = ready && o < NF && (ty[i] || (plane(d, v->b[i].fd, 0x20203852, c->m->sw, c->m->sh, c->stride, 0, &ty[i], &iy[i]) && plane(d, v->b[i].fd, 0x38385247, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &tuv[i], &iuv[i])));
 		GstClockTime base = gst_element_get_base_time(v->pipe), now = (GstClockTime) j->ts * 1000;
 		if (ok && base && now > base) {
-			const guint in[5] = { ty[i], tuv[i], old < 0 ? 0 : tg[old][0], old < 0 ? 0 : tg[old][1], trust }; float r3[3] = { 1 }, t3[3] = { 0 }, sn[9]; grain(c, j->gain, sn); const gboolean clean = sn[4] < CLEAN || g_async_queue_length(v->jobs) > 2; /* too warm to keep up: rather a noisy frame than none */ if (old >= 0) past(j->P, j->S, P0, S0, v->level > 0, r3, t3);
+			const guint in[5] = { ty[i], tuv[i], old < 0 ? 0 : tg[old][0], old < 0 ? 0 : tg[old][1], trust }; float r3[3] = { 1 }, t3[3] = { 0 }, sn[9]; grain(c, j->gain, j->left, sn); const gboolean clean = sn[4] < CLEAN || g_async_queue_length(v->jobs) > 2; /* too warm to keep up: rather a noisy frame than none */ if (old >= 0) past(j->P, j->S, P0, S0, v->level > 0, r3, t3);
 			for (int k = 1; k >= 0; k--) {
 				guint p = k ? cp : yp; glUseProgram(p); for (int q = 0; q < 5; q++) { glActiveTexture(GL_TEXTURE0 + q); glBindTexture(GL_TEXTURE_2D, k && q == 4 ? 0 : in[q]); } warp_uniforms(p, c, &j->w);
 				glUniform3fv(glGetUniformLocation(p, "mr"), 1, r3); glUniform3fv(glGetUniformLocation(p, "mt"), 1, t3); glUniform1f(glGetUniformLocation(p, "keep"), old < 0 || clean ? 0 : keep); glUniform1fv(glGetUniformLocation(p, "sn"), 9, sn);
@@ -307,7 +321,7 @@ static gpointer film(gpointer p)
 		g_mutex_lock(&c->lock); give(c, i); g_mutex_unlock(&c->lock); g_free(j);
 	}
 	if (r) for (int k = 0; k < 40 && r->inside > 0; k++) enc_drain(r, GST_APP_SRC(v->src), 50);
-	g_message("film: %.1f ms per frame, %d frames left in the encoder", busy / MAX(v->frames, 1), r ? r->inside : 0);
+	g_message("film: %.1f ms per frame, %d frames left in the encoder, gain %.1f, %.2f of the noise left", busy / MAX(v->frames, 1), r ? r->inside : 0, c->gain, v->left_over);
 	for (int i = 0; i < NB; i++) if (ty[i]) { glDeleteTextures(1, &ty[i]); glDeleteTextures(1, &tuv[i]); eglDestroyImageKHR(d, iy[i]); eglDestroyImageKHR(d, iuv[i]); } for (int i = 0; i < NF; i++) for (int k = 0; k < 2; k++) if (tg[i][k]) { glDeleteFramebuffers(1, &fb[i][k]); glDeleteTextures(1, &tg[i][k]); eglDestroyImageKHR(d, ig[i][k]); }
 	enc_free(r); eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(d, cx); return NULL;
 }
@@ -316,7 +330,7 @@ static void feed(PppCamera *c)
 {
 	Video *v = c->v; int keep = v->stopping ? 0 : AHEAD;
 	while (v->nfifo > keep) {
-		int i = v->fifo[0]; memmove(v->fifo, v->fifo + 1, --v->nfifo * sizeof *v->fifo); guint n = v->b[i].n; Job *j = g_new0(Job, 1); float S[3]; j->buf = i; j->ts = v->stamp[n % HIST]; j->gain = c->gain;
+		int i = v->fifo[0]; memmove(v->fifo, v->fifo + 1, --v->nfifo * sizeof *v->fifo); guint n = v->b[i].n; Job *j = g_new0(Job, 1); float S[3]; j->buf = i; j->ts = v->stamp[n % HIST]; j->gain = c->gain; j->left = v->left_over;
 		if (g_async_queue_length(v->jobs) > 4) { v->lost++; give(c, i); g_free(j); continue; }
 		smooth(c, n, v->n > HIST - 4 ? v->n - (HIST - 4) : 0, v->n, S); warp(c, n, S, n < v->n, &j->w); memcpy(j->P, v->path[n % HIST], sizeof j->P); memcpy(j->S, S, sizeof S); g_async_queue_push(v->jobs, j);
 	}
