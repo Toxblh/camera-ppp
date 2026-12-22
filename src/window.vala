@@ -73,6 +73,20 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	private bool landscape;
 	private uint awake;
 
+	/* Gallery-PPP opens a picture in a few hundredths of a second; without it, whatever the system has for the file */
+	private void show_file (string path) {
+		string gallery = Environment.find_program_in_path ("gallery-ppp") ?? Path.build_filename (Environment.get_home_dir (), ".local", "bin", "gallery-ppp");
+		if (FileUtils.test (gallery, FileTest.IS_EXECUTABLE)) {
+			try {
+				Process.spawn_async (null, { gallery, path }, null, 0, null, null);
+				return;
+			} catch (SpawnError e) {
+				warning ("gallery: %s", e.message);
+			}
+		}
+		new Gtk.FileLauncher (File.new_for_path (path)).launch.begin (this, null);
+	}
+
 	public Window (Gtk.Application app) {
 		Object (application: app, title: "Camera-PPP", default_width: 360, default_height: 720);
 		add_css_class ("camera");
@@ -228,7 +242,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		last.add_css_class ("thumb");
 		last.clicked.connect (() => {
 			if (last_path != null)
-				new Gtk.FileLauncher (File.new_for_path (last_path)).launch.begin (this, null);
+				show_file (last_path);
 		});
 		busy = new Gtk.DrawingArea () { can_target = false };
 		busy.set_draw_func (draw_busy);
