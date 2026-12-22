@@ -307,6 +307,13 @@ static void pattern_learn(Shot *s)
 	if (!s->pat || !s->npat) return; const int w = s->m->eng->w, h = s->m->eng->h; const size_t n = (size_t) w * h; pattern_load(s->m); if (pattern && pattern->n >= 600 && !s->dark) return;
 	float mid[4]; enum { NS = 20000 }; float *q = g_new(float, NS); for (int k = 0; k < 4; k++) { for (int i = 0; i < NS; i++) q[i] = s->pat[(size_t) ((i * 7919ull % (h / 2)) * 2 + (k >> 1)) * w + (i * 104729ull % (w / 2)) * 2 + (k & 1)]; mid[k] = middle(q, NS); } g_free(q);
 	if (mid[0] / s->npat > 24) { g_message("pattern: too much light"); return; }
+	/* A lamp is seen even in the shortest frames, and would stay in the map as a faint picture of itself. Squares of 64 pixels of frames without light
+	 * keep within .6 steps of the map, and within 1.4 of the middle when there is no map yet. */
+	const gboolean known = pattern && pattern->n >= 60; float far = 0;
+	for (int y = 0; y + 64 <= h; y += 64) for (int x = 0; x + 64 <= w; x += 64) {
+		float a = 0; for (int j = y; j < y + 64; j++) for (int i = x; i < x + 64; i++) a += (s->pat[(size_t) j * w + i] - mid[(j & 1) * 2 + (i & 1)]) * (16 / DEEP_GAIN) / s->npat - (known ? pattern->d[(size_t) j * w + i] / 64.f : 0);
+		far = MAX(far, fabsf(a) / 4096); }
+	if (far > (known ? 1.25f : 2)) { g_message("pattern: a light in view, %.1f steps, not learned", far); return; }
 	if (!pattern) { if (!(pattern = g_try_malloc0(pattern_size))) return; pattern->magic = 0x31505050; pattern->w = w; pattern->h = h; }
 	const float a = 64.f * 16 / DEEP_GAIN / (pattern->n + s->npat), b = (float) pattern->n / (pattern->n + s->npat);
 	for (int y = 0; y < h; y++) { const guint16 *p = s->pat + (size_t) y * w; gint16 *d = pattern->d + (size_t) y * w; for (int x = 0; x < w; x++) d[x] = CLAMP(lrintf(d[x] * b + (p[x] - mid[(y & 1) * 2 + (x & 1)]) * a), -32000, 32000); }

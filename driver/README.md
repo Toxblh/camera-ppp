@@ -17,3 +17,7 @@ they get a level of their own. Camera-PPP averages this over a burst. Holding on
 The driver names two of the bits of 0x4000 only; that bits 5 and 4 are the triggers by gain and by exposure is an assumption. To check it, as root, with
 `tools/level 54 16 14 12` running: `ov-reg 4000 c1`. If the level then stays the same from one block of lines to the next, a control like "Pixel Correction" that
 clears these bits while a burst is taken is worth adding.
+
+Measured on the phone: with the level held (one exposure throughout) the frames agree within .08 steps; with the exposure changed by one line they jump by
+.4 to .6 steps at gain 16, and 19 of 20 changes give a new level. A rear camera streaming at the same time is far worse: the level jumps by 6 steps and the
+noise of the rows is five times as strong. No other camera program may be open while the front sensor is measured. The backlight and a busy processor change nothing.

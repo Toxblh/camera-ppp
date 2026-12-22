@@ -51,6 +51,9 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
  * .2, so averaging a few of them helps less than for white noise, and in the dark nearly all of it is read noise. */
 #define READ_SEEN 1.f
 #define LUMA_N .4f
+#ifndef LUMA_DEEP
+#define LUMA_DEEP .65f
+#endif
 #define SHADE CAL_FRONT_SHADE
 /* The fit behind CAL_FRONT_SHADE (tools/fit-front.py) had samples only where the reference photo overlaps the wide front
  * view. Its dip of 3 % in the red at mid radius is real (a grey wall shows the ring without it), but past r2 = .52 the
@@ -1084,7 +1087,7 @@ static void finish_strip(int s, void *p)
 #ifdef PPP_FRONT
 	/* In the dark, pattern and rows leave half as much again as the merged noise, and no merging makes less of them. At .4 half of
 	 * the flat places passed for texture and kept their grain. */
-	float n2 = (j->deep ? .65f : LUMA_N)*model*j->spread;
+	float n2 = (j->deep ? LUMA_DEEP : LUMA_N)*model*j->spread;
 #else
 	float n2 = LUMA_N*model*j->spread;
 #endif
