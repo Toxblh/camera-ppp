@@ -309,7 +309,7 @@ typedef struct {
 	float fu[MAXN][TY][TX], fv[MAXN][TY][TX];   /* flow, half-size pixels */
 	float (*trust)[BY][BX]; float shake[MAXN], drop[MAXN], sharp[MAXN];
 	float wb[3], m[9]; Rows *rows;
-	uint16_t *mrg[3], *clean[3]; float power[BY][BX], width[BY][BX], means[BY][BX][4];
+	uint16_t *mrg[3], *clean[3]; float power[BY][BX], crisp[BY][BX], width[BY][BX], means[BY][BX][4];
 	float tone[161], head;      /* tone curve of this photo; how far its lights reach over white, stops */
 	uint8_t *gain; float gain_max;
 	float norm, spread, ev; int fine; float *ab[4]; int lw, lh;
@@ -682,6 +682,42 @@ static inline void gather(Accum *restrict acc, const uint8_t *restrict raw, int 
 #endif
 }
 
+/* The kernel blurs. How narrow may it be? In a hand the frames fall between each other's pixels, and with many of them every colour
+ * has samples close to every place: then a narrow kernel shows detail that the wide one loses. On a stand they all fall on the same
+ * spots and a narrow kernel leaves holes. So: the narrowest kernel with which the least served colour of the least served pixel
+ * still gets as much as KEEN full samples. */
+/* A narrow kernel adds noise only among the finest detail: the reconstruction must know, the cleaning of the coarser grain must not. */
+#ifndef SHARE
+#define SHARE .5f
+#endif
+#ifndef CRISP
+#define CRISP 1.f
+#endif
+#ifndef KEEN
+#define KEEN .8f
+#endif
+typedef struct { float k, dx, dy; int sx, sy; } Hit;
+static void served(const Hit *h, int n, float width, float *least, float *noise)
+{
+	float w[4][3] = {{0}}, w2[4][3] = {{0}};
+	for (int i = 0; i < n; i++) {
+		float ex[3], ey[3]; for (int t = 0; t < 3; t++) { float x = t-1-h[i].dx, y = t-1-h[i].dy; ex[t] = fexp2(-width*x*x); ey[t] = h[i].k*fexp2(-width*y*y); }
+		const float side = ex[0]+ex[2], flat = ey[0]+ey[2], side2 = ex[0]*ex[0]+ex[2]*ex[2], flat2 = ey[0]*ey[0]+ey[2]*ey[2], mid = ex[1]*ey[1], a = side*ey[1], b = ex[1]*flat, c = side*flat;
+		const float mid2 = mid*mid, a2 = side2*ey[1]*ey[1], b2 = ex[1]*ex[1]*flat2, c2 = side2*flat2;
+		for (int q = 0; q < 4; q++) {
+			const int row = (h[i].sy+(q>>1))&1, col = (h[i].sx+(q&1))&1, own = 2*row, other = 2-own;
+			if (row == col) { w[q][own] += mid; w[q][1] += a+b; w[q][other] += c; w2[q][own] += mid2; w2[q][1] += a2+b2; w2[q][other] += c2; }
+			else { w[q][1] += mid+c; w[q][own] += a; w[q][other] += b; w2[q][1] += mid2+c2; w2[q][own] += a2; w2[q][other] += b2; }
+		}
+	}
+	*least = 1e9f; *noise = 0; for (int q = 0; q < 4; q++) for (int c = 0; c < 3; c++) { *least = MIN(*least,w[q][c]); *noise += w2[q][c]/(w[q][c]*w[q][c]+1e-12f); }
+}
+static float keen(const Hit *h, int n, float width, float *more)
+{
+	*more = 1; if (n < 4) return width; float least, base, noise; served(h,n,width,&least,&base); if (least < KEEN) return width;
+	float lo = 1, hi = 3; for (int i = 0; i < 4; i++) { float m = .5f*(lo+hi); served(h,n,width*m,&least,&noise); if (least >= KEEN) lo = m; else hi = m; }
+	served(h,n,width*lo,&least,&noise); *more = noise/base; return width*lo;
+}
 /* At 2x, each output phase is a sensor grid offset by a quarter
  * pixel. Use a narrower kernel to resolve the extra samples. */
 static void merge_tile(int task, void *p)
@@ -693,7 +729,7 @@ static void merge_tile(int task, void *p)
 		int bx = col+(fine ? RX0/BLK : 0);
 		Accum acc = {0}; float sw = 0, sw2 = 0;
 		int x0 = bx*BLK, y0 = by*BLK;
-		float width = fine ? 4.5f : j->width[by][bx];
+		float width = 4.5f, more = 1; Hit hit[MAXN]; int id[MAXN], hits = 0;
 		for (int i = 0; i < j->n; i++) {
 			float confidence = j->trust[i][by][bx] * j->sharp[i];
 			if (i != j->ref && (j->drop[i] < .15f || confidence <= 0)) continue;
@@ -706,14 +742,19 @@ static void merge_tile(int task, void *p)
 				sx = CLAMP(sx,2,W-BLK-2); sy = CLAMP(sy,2,H-BLK-2);
 			}
 			sw += confidence; sw2 += confidence*confidence;
-			if (j->wide) gather(&acc,j->raw[i],1,sx,sy,u-iu,v-iv,confidence,width);
-			else gather(&acc,j->raw[i],0,sx,sy,u-iu,v-iv,confidence,width);
+			id[hits] = i; hit[hits++] = (Hit){confidence,u-iu,v-iv,sx,sy};
+		}
+		if (!fine) width = keen(hit,hits,j->width[by][bx],&more);
+		for (int i = 0; i < hits; i++) {
+			const Hit *h = hit+i;
+			if (j->wide) gather(&acc,j->raw[id[i]],1,h->sx,h->sy,h->dx,h->dy,h->k,width);
+			else gather(&acc,j->raw[id[i]],0,h->sx,h->sy,h->dx,h->dy,h->k,width);
 		}
 		/* The squared normalised weights estimate inverse effective frame count. */
 		int ox = col*step*BLK+(phase&1), oy = row*step*BLK+(phase>>1);
 		if (!phase) for (int v = 0; v < step && row*step+v < BY; v++)
 			for (int u = 0; u < step && col*step+u < BX; u++)
-				j->power[row*step+v][col*step+u] = sw2/(sw*sw);
+				j->power[row*step+v][col*step+u] = sw2/(sw*sw)*powf(more,SHARE), j->crisp[row*step+v][col*step+u] = powf(more,1-SHARE);
 		for (int c = 0; c < 3; c++) {
 			/* Store unbalanced sensor values, six fractional bits. Apply
 			 * shading per pixel in the reconstruction pass. */
@@ -785,7 +826,7 @@ static void reconstruct(int t, void *p)
 			for (int x = 0; x < w; x++) {
 				int q = x+G;
 				float l = avg[0][x], u = avg[1][x], v = avg[2][x];
-				float noise = (j->shot*MAX(l,0.f)+j->read) * j->power[(y-2)/BLK][(x0+x)/BLK];
+				float noise = (j->shot*MAX(l,0.f)+j->read) * j->power[(y-2)/BLK][(x0+x)/BLK] * fmaxf(1, CRISP*j->crisp[(y-2)/BLK][(x0+x)/BLK]);
 				/* at high gain the estimate itself is noisy: ask for more evidence */
 				noise *= 1.f+.45f*j->shot;
 				float vl = MAX(avg[3][x]-l*l-.112f*noise,0.f), vc = MAX(avg[4][x]-u*u-v*v-4.24f*noise,0.f);
