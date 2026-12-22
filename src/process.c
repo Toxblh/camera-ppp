@@ -42,9 +42,17 @@
 static inline void noise_params(float gain, int wide, float *shot, float *read)
 {
 	(void)wide;
+#ifdef RAWNOISE   /* measured with that filter off */
+	*shot = .0875f*gain; *read = .04f + .024f*gain*gain;
+#else
 	*shot = NOISE_A*gain;
 	*read = .3f + .015f*gain*gain;
+#endif
 }
+/* The sensor's own pixel filter (register 0x5000, on in the driver) smears noise along the rows: neighbours of a colour agree by
+ * .2, so averaging a few of them helps less than for white noise, and in the dark nearly all of it is read noise. */
+#define READ_SEEN 1.f
+#define LUMA_N .4f
 #define SHADE CAL_FRONT_SHADE
 /* The fit behind CAL_FRONT_SHADE (tools/fit-front.py) had samples only where the reference photo overlaps the wide front
  * view. Its dip of 3 % in the red at mid radius is real (a grey wall shows the ring without it), but past r2 = .52 the
@@ -76,6 +84,9 @@ static inline void noise_params(float gain, int wide, float *shot, float *read)
 	*shot = (wide ? NOISE_A : .170f)*gain;
 	*read = wide ? .04f + .105f*gain*gain : .2f*gain*gain;
 }
+/* how much of the sensor's noise is left in the luma: photon part, and the share of the read part */
+#define READ_SEEN .45f
+#define LUMA_N .2f
 #define SHADE CAL_SHADE
 #define SHADE_R2 1.f
 #define MATRIX CAL_M
@@ -218,7 +229,9 @@ static void scene(float gain, float ev) { g_gain = gain; float t = CLAMP(logf(MA
 static void black_sites(float gain, float o[4])
 {
 #ifdef PPP_FRONT
-	(void) gain; o[0] = o[1] = o[2] = o[3] = 0;
+	/* falls instead, green most; there at once after a change of gain */
+	static const float at[4][5] = { { 1, .1f, .2f, .2f, .3f }, { 4, -.3f, -.15f, -.15f, -.28f }, { 8, -1.43f, -2.15f, -1.87f, -.95f }, { 16, -2.4f, -4.1f, -3.7f, -1.5f } };
+	int k = 0; while (k < 2 && gain > at[k+1][0]) k++; const float t = CLAMP((gain - at[k][0]) / (at[k+1][0] - at[k][0]), 0.f, 1.f); for (int i = 0; i < 4; i++) o[i] = at[k][i+1] + t * (at[k+1][i+1] - at[k][i+1]);
 #else
 	static const float at[5][2] = { { 1, .27f }, { 4, 1.3f }, { 8, 1.5f }, { 14, .5f }, { 16, .5f } }; float b = at[0][1];
 	for (int i = 0; i < 4; i++) if (gain > at[i][0]) b = at[i][1] + (at[i+1][1] - at[i][1]) * MIN((gain - at[i][0]) / (at[i+1][0] - at[i][0]), 1.f);
@@ -993,14 +1006,14 @@ static void finish_strip(int s, void *p)
 	/* Estimate the variance of structure above the noise floor, then
 	 * average overlapping local fits to avoid printing a box around edges. */
 	float model = j->shot*j->norm*SCALE;
-	float n2 = .2f*model*j->spread;
+	float n2 = LUMA_N*model*j->spread;
 	float unit_read = j->read*j->norm*SCALE/j->shot;
 	int radius = 3;
 	box_small(Y,A,w,h,radius,T);
 	for (size_t i = 0; i < n; i++) S[i] = Y[i]*Y[i];
 	box_small(S,B,w,h,radius,T);
 	for (size_t i = 0; i < n; i++) {
-		float v = n2*local_noise(j, a0 + (int) (i / w), b0 + (int) (i % w))*(A[i]+.01f+.45f*unit_read), texture = MAX(B[i]-A[i]*A[i]-2.5f*v,0.f);
+		float v = n2*local_noise(j, a0 + (int) (i / w), b0 + (int) (i % w))*(A[i]+.01f+READ_SEEN*unit_read), texture = MAX(B[i]-A[i]*A[i]-2.5f*v,0.f);
 		S[i] = texture / (texture+1.4f*v);
 		B[i] = A[i]*(1-S[i]);
 	}
@@ -1013,7 +1026,7 @@ static void finish_strip(int s, void *p)
 		t[0] = 3*q[0]; u[0] = 3*q[0]*q[0]; t[w-1] = 3*q[w-1]; u[w-1] = 3*q[w-1]*q[w-1];
 		for (int x = 1; x < w-1; x++) { t[x] = q[x-1]+q[x]+q[x+1]; u[x] = q[x-1]*q[x-1]+q[x]*q[x]+q[x+1]*q[x+1]; }
 	}
-	float extra = .01f+.45f*unit_read;
+	float extra = .01f+READ_SEEN*unit_read;
 	for (int y = 0; y < h; y++) {
 		int up = y ? -w : 0, dn = y < h-1 ? w : 0;
 		for (int x = 0; x < w; x++) {

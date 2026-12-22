@@ -1,9 +1,9 @@
-/* Bursts of several exposures of one scene, for work on the computer. bracket DIR US:GAIN:COUNT ... ; first come two frames as the viewfinder has them (black level settled).
+/* Bursts of several exposures of one scene, for work on the computer. bracket DIR US:GAIN:COUNT ... (FRONT=1: front camera); first come two frames as the viewfinder has them (black level settled).
  * all.raw: 16-bit little endian, 10 bits used, full size; all.txt: one line a frame */
 #include "../src/camera-private.h"
 int main(int argc, char **argv)
 {
-	GError *e = NULL; PppCamera *c = ppp_camera_new(FALSE, FALSE, &e); if (!c) { puts(e->message); return 1; } g_usleep(4000000); puts(ppp_camera_describe(c)); const size_t n = (size_t) c->w * c->h;
+	GError *e = NULL; const gboolean front = g_getenv("FRONT") != NULL; PppCamera *c = ppp_camera_new(front, FALSE, &e); if (!c) { puts(e->message); return 1; } g_usleep(4000000); puts(ppp_camera_describe(c)); const size_t n = (size_t) c->w * c->h;
 	g_autofree char *p = g_strdup_printf("%s/all.raw", argv[1]), *q = g_strdup_printf("%s/all.txt", argv[1]); FILE *o = fopen(p, "wb"), *t = fopen(q, "w"); guint16 *f[64]; int nf = 0; guint last = 0;
 	g_mutex_lock(&c->lock); c->fwait = 1 << 30; /* the lens stays */ g_mutex_unlock(&c->lock);
 	for (int a = 1; a < argc; a++) {
