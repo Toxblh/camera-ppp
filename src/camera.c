@@ -72,6 +72,13 @@ static gboolean stream(PppCamera *c, GError **error)
 	int t = CAPTURE; if (ioctl(c->vfd, VIDIOC_STREAMON, &t)) FAIL("Поток камеры не запустился"); return TRUE;
 }
 
+/* When the frame was taken, by the clock of g_get_monotonic_time. The ISP driver stamps frames with the clock that also counts
+ * sleep: after the phone had slept, films began that much later than their sound. */
+gint64 ppp_stamp(const struct v4l2_buffer *b)
+{
+	gint64 t = b->timestamp.tv_sec * G_USEC_PER_SEC + b->timestamp.tv_usec; struct timespec m, s; clock_gettime(CLOCK_MONOTONIC, &m); clock_gettime(CLOCK_BOOTTIME, &s);
+	const gint64 now = m.tv_sec * G_USEC_PER_SEC + m.tv_nsec / 1000, slept = s.tv_sec * G_USEC_PER_SEC + s.tv_nsec / 1000 - now; return t > now ? t - slept : t;
+}
 /* ---- exposure ---- */
 void ppp_expose(PppCamera *c, float us, float gain)
 {
@@ -243,20 +250,34 @@ static void patches(const Model *m, const guint8 *map, int stride, float gain, f
 	}
 }
 static int by_float(const void *a, const void *b) { float x = *(const float *) a, y = *(const float *) b; return x < y ? -1 : x > y; }
-/* After a change of gain the sensor's black level needs up to three seconds to settle, and night shots start at once: up to 3
- * steps too much or too little, which tints the shadows. The viewfinder's last frame before the change had settled; the same
- * scene must give the same light, so what differs beyond the exposure is the black level. */
-static float black_drift(const Shot *s, const Buf *q, const guint8 *map, int stride)
+/* The black level moves with gain, time and warmth by up to three steps, more than all the light of a dark room, and every
+ * colour site by its own amount: photos came out green or purple. So a long shot also takes a few frames at the same gain with
+ * next to no exposure: what they show is the black level. */
+static float middle(float *d, int n) { if (!n) return 0; qsort(d, n, sizeof *d, by_float); return d[n / 2]; }
+static void black_frame(Shot *s, const guint8 *map, int stride, float gain)
 {
-	if (!s->ref_ev) return 0; static __thread float now[PATCHES][4], d[PATCHES * 4]; patches(s->m, map, stride, q->gain, now); const float k = q->us * q->gain / s->ref_ev; int n = 0;
-	for (int i = 0; i < PATCHES; i++) for (int c = 0; c < 4; c++) if (now[i][c] > -1e5f && s->ref[i][c] > -1e5f && s->ref[i][c] * k < 60) d[n++] = now[i][c] - k * s->ref[i][c]; /* dark patches: there exposure errors weigh little */
-	if (n < 200) return 0; qsort(d, n, sizeof *d, by_float); return CLAMP(d[n / 2], -4, 4);
+	static __thread float now[PATCHES][4]; patches(s->m, map, stride, gain, now); for (int i = 0; i < PATCHES; i++) for (int k = 0; k < 4; k++) s->bk[i][k] = (s->nbk ? s->bk[i][k] : 0) + now[i][k]; s->nbk++;
+}
+static void black_found(const Shot *s, float o[4])
+{
+	float *d = g_new(float, PATCHES); for (int k = 0; k < 4; k++) { for (int i = 0; i < PATCHES; i++) d[i] = s->bk[i][k] / MAX(s->nbk, 1); o[k] = CLAMP(middle(d, PATCHES), -6, 6); } g_free(d);
+}
+/* The frames without light come last. How far the level had moved before is seen by the scene itself: same exposure, same light. */
+static void black_fix(Shot *s)
+{
+	if (!s->nbk || !s->seen || s->n < 1) return; float o[4], *d = g_new(float, PATCHES * 4), lo = 9, hi = -9; black_found(s, o); const size_t w = s->m->eng->w, h = s->m->eng->h;
+	for (int f = 0; f < s->n; f++) {
+		int n = 0; for (int i = 0; i < PATCHES; i++) for (int k = 0; k < 4; k++) { float a = s->seen[f][i][k], b = s->seen[s->n - 1][i][k]; if (a > -1e5f && b > -1e5f && b < 60) d[n++] = a - b; }
+		const float moved = n < 200 ? 0 : CLAMP(middle(d, n), -4, 4); lo = MIN(lo, moved); hi = MAX(hi, moved); guint16 *q = (guint16 *) s->f[f];
+		for (size_t y = 0; y < h; y++, q += w) { const float u = (((y >> 1) * 5 + f * 3) & 7) / 8.f + .0625f; const int a = floorf(o[(y & 1) * 2] + moved + u), b = floorf(o[(y & 1) * 2 + 1] + moved + u); if (a || b) for (size_t x = 0; x < w; x += 2) { int e = q[x], g = q[x + 1]; q[x] = e < 1023 ? CLAMP(e - a, 0, 1022) : e; q[x + 1] = g < 1023 ? CLAMP(g - b, 0, 1022) : g; } }
+	}
+	g_free(d); g_message("black level: R %+.2f G %+.2f %+.2f B %+.2f against the table, moved %+.2f..%+.2f", o[0], o[1], o[2], o[3], lo, hi);
 }
 /* On the way every colour site is brought to the same black level. The correction is a fraction of a step, so it is dithered over
  * rows and frames: eight frames, or eight rows of a colour, add up to the exact value. */
-static guint8 *pack10(const Model *m, const guint8 *map, int stride, float gain, float drift)
+static guint8 *pack10(const Model *m, const guint8 *map, int stride, float gain, const float *more)
 {
-	static gint turn; const int w = m->eng->w, h = m->eng->h, k = g_atomic_int_add(&turn, 1); float over[4]; m->eng->black_sites(gain, over); for (int i = 0; i < 4; i++) over[i] += drift;
+	static gint turn; const int w = m->eng->w, h = m->eng->h, k = g_atomic_int_add(&turn, 1); float over[4]; m->eng->black_sites(gain, over); if (more) for (int i = 0; i < 4; i++) over[i] += more[i];
 	guint16 *dst = g_malloc((size_t) w * h * 2), row[4224]; const guint8 *src = map + (size_t) m->oy * stride + m->ox * 2;
 	for (int y = 0; y < h; y++, src += stride) {
 		guint16 *d = dst + (size_t) y * w; const float u = (((y >> 1) * 5 + k * 3) & 7) / 8.f + .0625f; const int a = floorf(over[(y & 1) * 2] + u), b = floorf(over[(y & 1) * 2 + 1] + u);
@@ -345,6 +366,7 @@ static void calibrate(Shot *s)
 static void work(gpointer p, gpointer data)
 {
 	(void) data; Shot *s = p; if (s->dark) { calibrate(s); for (int i = 0; i < s->n; i++) g_free(s->f[i]); g_idle_add(finished, s); return; } const PppEngine *e = s->m->eng; guint8 *rgb = g_try_malloc((size_t) e->out_w * e->out_h * 3); PppShot in = { s->gain, s->rg, s->bg, s->ev, s->zoom >= 1.95 ? 2 : 0, 10, s->plain }; PppReport r = { 0 };
+	black_fix(s); g_free(s->seen); s->seen = NULL;
 	if (s->raw) { /* the burst itself, for tools/develop and the lab scripts */
 		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\n", s->us, s->gain, s->n); g_file_set_contents(m, t, -1, NULL);
 		for (int i = 0; i < s->n; i++) { g_autofree char *q = g_strdup_printf("%s/00-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[i], e->w * 2, e->h, f); fclose(f); } }
@@ -388,29 +410,35 @@ static gpointer run(gpointer p)
 		if (ioctl(c->vfd, VIDIOC_DQBUF, &b)) { if (errno == EAGAIN || errno == EINTR) continue; g_mutex_lock(&c->lock); if (!c->failure) c->failure = g_strdup_printf("Ошибка камеры: %s", g_strerror(errno)); g_mutex_unlock(&c->lock); break; }
 		Buf *q = &c->b[b.index]; if (b.flags & V4L2_BUF_FLAG_ERROR) { queue(c, b.index); continue; }
 		g_mutex_lock(&c->lock);
-		gint64 t = b.timestamp.tv_sec * G_USEC_PER_SEC + b.timestamp.tv_usec; double ms = c->last ? (t - c->last) / 1e3 : 0; if (c->last && t > c->last) c->fps += .1 * (1e6 / (t - c->last) - c->fps); c->last = t;
+		gint64 t = ppp_stamp(&b); double ms = c->last ? (t - c->last) / 1e3 : 0; if (c->last && t > c->last) c->fps += .1 * (1e6 / (t - c->last) - c->fps); c->last = t;
 		if (c->settle && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; }
 		q->us = c->us; q->gain = c->gain; q->focus = c->fpos; q->steady = !c->settle && !c->fwait; q->seq = ++c->seq;
 		Shot *w = c->want;
 		if (w) { if (c->settle || c->fwait || (!w->n && c->fstate == PPP_FOCUS_SEEKING && g_get_monotonic_time() - w->t0 < 900000)) w = NULL; else if (c->wskip) { c->wskip--; w = NULL; } }
 		g_mutex_unlock(&c->lock);
-		if (w && w->fixed && !w->dark && !w->astro && !w->n) g_message("night: black level off by %.2f", black_drift(w, q, q->map, c->stride));
 		if (w && w->astro) { /* astro: hand the frame over when the worker is free, else let it go */
-			if (g_async_queue_length(w->q) < 1) { g_async_queue_push(w->q, pack10(c->m, q->map, c->stride, q->gain, black_drift(w, q, q->map, c->stride))); w->n++; }
-			if (w->n >= w->target || g_get_monotonic_time() - w->t0 > w->limit) { g_mutex_lock(&c->lock); c->want = NULL; ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); g_async_queue_push(w->q, w); }
+			if (w->nbk < NBLACK) { /* first the black level, once it has come to rest */
+				if (g_get_monotonic_time() - w->t0 > 3200000) black_frame(w, q->map, c->stride, q->gain);
+				if (w->nbk == NBLACK) { black_found(w, w->over); g_message("black level: R %+.2f G %+.2f %+.2f B %+.2f against the table", w->over[0], w->over[1], w->over[2], w->over[3]); w->t0 = g_get_monotonic_time(); g_mutex_lock(&c->lock); ppp_expose(c, w->us, w->gain); c->wskip = 2; g_mutex_unlock(&c->lock); }
+			} else if (g_async_queue_length(w->q) < 1) { g_async_queue_push(w->q, pack10(c->m, q->map, c->stride, q->gain, w->over)); w->n++; }
+			if (w->nbk == NBLACK && (w->n >= w->target || g_get_monotonic_time() - w->t0 > w->limit)) { g_mutex_lock(&c->lock); c->want = NULL; ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); g_async_queue_push(w->q, w); }
+			w = NULL;
+		}
+		if (w && w->n == w->target) { /* the shot is taken, now frames without light at the same gain */
+			black_frame(w, q->map, c->stride, q->gain); if (w->nbk == NBLACK) { g_mutex_lock(&c->lock); c->want = w->next; ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); submit(w); }
 			w = NULL;
 		}
 		if (w) { /* tripod: copy while the next frame is being exposed */
-			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else w->f[w->n] = pack10(c->m, q->map, c->stride, q->gain, black_drift(w, q, q->map, c->stride)); if (!w->n && !w->dark) quick(c, w, w->f[0], c->white); w->n++; w->us = q->us; w->gain = q->gain;
+			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { w->f[w->n] = pack10(c->m, q->map, c->stride, q->gain, NULL); if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } if (!w->n && !w->dark) quick(c, w, w->f[0], c->white); w->n++; w->us = q->us; w->gain = q->gain;
 			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
-			if (w->n == w->target) { g_mutex_lock(&c->lock); c->want = w->next; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); submit(w); }
+			if (w->n == w->target) { const gboolean more = w->fixed && !w->dark; g_mutex_lock(&c->lock); if (more) ppp_expose(c, 0, w->gain); else { c->want = w->next; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); } g_mutex_unlock(&c->lock); if (!more) submit(w); }
 		}
 		/* To the screen before focusing, which takes up to 20 ms: the picture used to wait for it, now less, now more. Metering
 		 * comes first, it is quick, and every picture must be shown by its own brightness or lamp flicker shows. */
 		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms);
 		g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, c->px, c->py, c->sx, c->sy }; g_mutex_unlock(&c->vlock); g_atomic_int_set(&c->shown, c->seq);
 		g_mutex_unlock(&c->lock); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q);
-		if (c->seq % (c->seq < 40 ? 8 : 24) == 1) { float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : .25f; c->rg += a * (rg - c->rg); c->bg += a * (bg - c->bg); }
+		if (c->seq % (c->seq < 40 ? 8 : 24) == 1 && c->us > 200) { /* not from frames without light */ float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : .25f; c->rg += a * (rg - c->rg); c->bg += a * (bg - c->bg); }
 		c->held[c->nheld++] = b.index;
 		while (c->nheld > 2 && (c->nheld > HOLD || c->nheld + c->nfrozen > c->nb - 5)) { queue(c, c->held[0]); memmove(c->held, c->held + 1, --c->nheld * sizeof *c->held); }
 		g_mutex_unlock(&c->lock);
@@ -421,7 +449,7 @@ static gpointer run(gpointer p)
 static gpointer copy_run(gpointer p)
 {
 	Copy *k = p; PppCamera *c = k->c; Shot *s = k->s;
-	for (int i = 0; i < s->n; i++) { s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride, s->gain, 0); if (!i) quick(c, s, s->f[0], c->white); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
+	for (int i = 0; i < s->n; i++) { s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride, s->gain, NULL); if (!i) quick(c, s, s->f[0], c->white); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
 	submit(s); g_free(k); return NULL;
 }
 /* Astro: frames of up to 0.7 s for a minute, added up on a thread of their own as they come (astro.c). The lens stays where
@@ -454,7 +482,6 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 	if (mode == PPP_MODE_PHOTO && !c->m->front && s->zoom < 1.95 && c->tev > 150000) { mode = PPP_MODE_NIGHT; g_message("dark: taken as a night photo"); }
 	s->mb = mode == PPP_MODE_ASTRO ? 220 : (mode == PPP_MODE_PHOTO ? s->zoom >= 1.95 ? HOLD : BURST : 20) * ((c->m->eng->w * c->m->eng->h) >> 19);
 	if (g_atomic_int_add(&pending_mb, s->mb) + s->mb > 1300) { s->error = g_strdup("Очередь снимков полна, подождите немного"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
-	if (mode != PPP_MODE_PHOTO) { for (int i = c->nheld - 1; i >= 0; i--) { const Buf *l = &c->b[c->held[i]]; if (l->us <= 0 || (i && c->settle)) continue; patches(c->m, l->map, c->stride, l->gain, s->ref); s->ref_ev = l->us * l->gain; break; } }
 	/* stars need a dark sky: a lit yard comes out better as a tripod shot */
 	if (mode == PPP_MODE_ASTRO && c->tev < 900000 && !g_getenv("PPP_STARS")) { mode = PPP_MODE_TRIPOD; g_message("too light for stars, taken as a tripod shot"); }
 	if (mode == PPP_MODE_ASTRO && !c->m->front) {
@@ -465,7 +492,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 		AstroOptions o = { .wb_r = wb[0], .wb_b = wb[2], .matrix = c->astro_m, .lens = { c->m->eng->lens_table(0), c->m->eng->lens_table(1), c->m->eng->lens_table(2) }, .phase_pixels = 1, .crop = (c->m->eng->w - c->m->eng->out_w) / 2, .threads = 2, .noise_a = .172f * 4, .noise_b = .04f * 16, .noise_c = .105f * 16 };
 		memcpy(c->astro_m, m, sizeof m);
 		if (!(s->astro = astro_new(c->m->eng->w, c->m->eng->h, &o))) { s->error = g_strdup("Не хватило памяти для снимка звёзд"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
-		c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, pl.exposure_us, pl.gain); s->us = c->tus; s->gain = c->tgain; s->target = pl.frames; s->limit = (gint64) (pl.frames * pl.frame_s * 1.6e6); s->fixed = TRUE; s->quick = c->quick; s->quick_data = c->quick_data;
+		c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, pl.exposure_us, pl.gain); s->us = c->tus; s->gain = c->tgain; ppp_expose(c, 0, s->gain); s->target = pl.frames; s->limit = (gint64) (pl.frames * pl.frame_s * 1.6e6); s->fixed = TRUE; s->quick = c->quick; s->quick_data = c->quick_data;
 		s->q = g_async_queue_new(); g_thread_unref(g_thread_new("astro", astro_run, s)); c->want = s; c->wskip = 2; g_mutex_unlock(&c->lock);
 		g_message("astro: %d frames of %.0f ms at gain %.2f, trails %.2f px, drift %.0f px", pl.frames, pl.exposure_us / 1e3, pl.gain, pl.trail_px, pl.drift_px); return;
 	}
@@ -649,7 +676,7 @@ void ppp_camera_free(PppCamera *c)
 	if (!c) return; g_atomic_int_set(&c->quit, 1); if (c->thread) g_thread_join(c->thread);
 	for (;;) { g_mutex_lock(&c->lock); int k = c->nfrozen; g_mutex_unlock(&c->lock); if (!k) break; g_usleep(5000); }
 	if (c->want && c->want->astro) { c->want->quick = NULL; g_async_queue_push(c->want->q, c->want); c->want = NULL; } /* its frames live in the sums, not in f[]: finish with what there is */
-	for (Shot *w = c->want, *next; w; w = next) { next = w->next; for (int i = 0; i < w->n; i++) g_free(w->f[i]); w->n = 0; w->error = g_strdup("Съёмка прервана"); g_idle_add(finished, w); }
+	for (Shot *w = c->want, *next; w; w = next) { next = w->next; for (int i = 0; i < w->n; i++) g_free(w->f[i]); w->n = 0; g_free(w->seen); w->seen = NULL; w->error = g_strdup("Съёмка прервана"); g_idle_add(finished, w); }
 	if (c->lfd >= 0) last_focus = c->fpos; ppp_video_free(c);
 	int t = CAPTURE; if (c->vfd >= 0) ioctl(c->vfd, VIDIOC_STREAMOFF, &t);
 	for (int i = 0; i < NBUF; i++) { if (c->b[i].map) munmap(c->b[i].map, c->b[i].len); if (c->b[i].fd >= 0) close(c->b[i].fd); }

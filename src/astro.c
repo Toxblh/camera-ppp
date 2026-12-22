@@ -589,6 +589,7 @@ typedef struct {
 	Astro *a; uint8_t *rgb; float *linear; float *gg;          /* green of the ground at every pixel */
 	uint8_t *fb; float *fs, *fg;                                           /* per cell: sky and ground level where the outline runs, else HOLE */
 	double poly[3][10]; float bg0[3], ped[3], gain, clip; int have_sky;
+	float *sure;                                                           /* without sky, per cell: how far the light there is beyond doubt, 0 to 1 */
 } Fin;
 
 static void norm_rows(void *ctx, int y0, int y1)
@@ -679,6 +680,10 @@ static void out_rows(void *ctx, int y0, int y1)
 			/* the ground moves with the general level of the sky, so that the two keep their relation; only the gradient is the sky's own */
 			else if (f->have_sky) for (int c = 0; c < 3; c++) v[c] += f->ped[c] - f->bg0[c];
 			if (lin) { lin[0] = v[0]; lin[1] = v[1]; lin[2] = v[2]; lin += 3; }
+			if (f->sure) { /* light no stronger than the doubt about the black level has no colour: white balance made it purple */
+				float cx = CLAMP((x + .5f) / CELL - .5f, 0.f, mw - 1.001f), cy = CLAMP((y + .5f) / CELL - .5f, 0.f, a->mh - 1.001f); int ix = cx, iy = cy; cx -= ix; cy -= iy; const float *q = f->sure + (size_t) iy * mw + ix;
+				float t = (q[0] * (1 - cx) + q[1] * cx) * (1 - cy) + (q[mw] * (1 - cx) + q[mw + 1] * cx) * cy, l = .25f * v[0] + .5f * v[1] + .25f * v[2]; t = MAX(t, l * l / (l * l + 70)); /* a lamp in the dark keeps its own */ for (int c = 0; c < 3; c++) v[c] = l + (v[c] - l) * t;
+			}
 			float r = v[0] * f->gain, g = v[1] * f->gain, b = v[2] * f->gain, L = MAX(r, MAX(g, b));
 			if (L > .4f) { float k = (.4f + .6f * (1 - expf(-(L - .4f) / .6f))) / L; r *= k; g *= k; b *= k; }   /* bright stars roll off with their colour */
 			o[0] = to8(M[0] * r + M[1] * g + M[2] * b); o[1] = to8(M[3] * r + M[4] * g + M[5] * b); o[2] = to8(M[6] * r + M[7] * g + M[8] * b);
@@ -695,6 +700,7 @@ int astro_finish(Astro *a, uint8_t *rgb, float *linear)
 	if (!(a->o.flags & ASTRO_NO_HOT)) hot_scan(a);
 	if (a->aligned && a->drift >= 1.5) update_mask(a); if (!(a->o.flags & ASTRO_ALL_SKY) && (!a->aligned || !a->have_mask)) memset(a->ground, 1, N);   /* the sky did not move or was not followed: the plain sum is the picture */
 	if (getenv("ASTRO_DEBUG")) { FILE *d = fopen(getenv("ASTRO_DEBUG"), "wb"); if (d) { fprintf(d, "P5 %d %d 1\n", mw, mh); fwrite(a->ground, 1, N, d); fclose(d); } }
+	if (!a->have_mask) rows(a, mh, 1, cell_rows, a);
 	rows(a, h, 2, norm_rows, a); free(a->cg); free(a->cr); free(a->cb); a->cg = a->cr = a->cb = NULL;
 	for (int i = 0; i < a->nbad; i++) { int y = a->bad[i] / w, x = a->bad[i] % w; if (x < 2 || y < 2 || x >= w - 2 || y >= h - 2) continue; float *p = a->gsum + (size_t) y * w + x; *p = RINGF(p, w); }
 	f.gg = malloc((size_t) w * h * sizeof(float)); if (!f.gg) return -1; rows(a, h, 1, green_rows, &f);
@@ -746,10 +752,18 @@ int astro_finish(Astro *a, uint8_t *rgb, float *linear)
 	{ /* the ground must not burn out, nor, alone, stay black */
 		float *t = malloc(N * sizeof *t); int q = 0; for (int i = 0; i < N; i++) if (a->ground[i] || !f.have_sky) t[q++] = a->cellv[i]; float p90 = 0;
 		if (q > N / 50) { qsort(t, q, sizeof *t, cmp_f); p90 = t[q * 9 / 10]; } free(t);
-		if (!f.have_sky) { if (!a->have_mask) { rows(a, mh, 1, cell_rows, a); float *u = malloc(N * sizeof *u); memcpy(u, a->cellv, N * sizeof *u); qsort(u, N, sizeof *u, cmp_f); p90 = u[N * 9 / 10]; free(u); } f.gain = MIN(.5f / MAX(p90, 1e-3f), .012f / sqrtf((a->nb + a->na * MAX(p90, 0.f)) / a->n)); }   /* as bright as the noise lets it be */
+		if (!f.have_sky) {
+			/* As bright as the noise lets it be, and no brighter than what is sure: the black level is known to some 1.4 steps. */
+			const float doubt = 1.4f; f.gain = MIN(.5f / hypotf(MAX(p90, 0.f), 15 * doubt), .012f / sqrtf((a->nb + a->na * MAX(p90, 0.f)) / a->n));
+			if ((f.sure = malloc(N * sizeof *f.sure))) for (int y = 0; y < mh; y++) for (int x = 0; x < mw; x++) {
+				float s = 0; int c = 0; for (int v = MAX(y - 3, 0); v <= MIN(y + 3, mh - 1); v++) for (int u = MAX(x - 3, 0); u <= MIN(x + 3, mw - 1); u++, c++) s += a->cellv[v * mw + u];
+				s = MAX(s / c, 0.f); s *= s; f.sure[y * mw + x] = s / (s + 4 * doubt * doubt);
+			}
+			if (getenv("ASTRO_TRACE")) fprintf(stderr, "no sky: p90 %.2f steps, gain %.4f\n", p90, f.gain);
+		}
 		else if (p90 > 0) f.gain = MIN(f.gain, MAX(3.f / p90, .0030f / sigma / 8));
 	}
 	f.clip = 1023 - a->o.black; rows(a, h - 2 * a->o.crop, 1, out_rows, &f); ret = 0;
 out:
-	free(f.gg); free(f.fs); free(f.fg); free(f.fb); return ret;
+	free(f.gg); free(f.fs); free(f.fg); free(f.fb); free(f.sure); return ret;
 }
