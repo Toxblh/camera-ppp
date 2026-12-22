@@ -1,5 +1,5 @@
 /* The front camera's long shots taken apart: one recorded burst, developed with and without each step.
- * deep rec FILE [US FRAMES]: a photo as the app takes it in the dark (or FRAMES of US at full gain), kept before anything is done to it
+ * deep rec FILE [US FRAMES]: a photo as the app takes it in the dark (or FRAMES of US at full gain; NO_NUDGE=1: one black level for all of them), kept before anything is done to it
  * deep dev FILE OUT.ppm [FRAMES]: develop it, with the first FRAMES only. PPP_NO_PATTERN=1, PPP_NO_ROWS=1, NO_DARK=1 (level from the table, one for all frames)
  * deep test ALL.raw OUT.ppm: a drawn scene on real frames without light (tools/bracket.c, 54 us at gain 16, from the third on); LAMP=.5:.5 the light's colour, DUMP=file: the frames as the engine gets them, for tools/develop (BITS, TEN=1, BLACK10=64), MOVE=px a frame, LIGHT=steps, BLACKS=n, WOBBLE=steps: the black level of every colour site strays by so much from frame to frame, or with HOLD=1 once before the shot and once after it, as it does without nudge; SEED=n
  * Set XDG_DATA_HOME to keep the owner's pattern and defects out of it. */

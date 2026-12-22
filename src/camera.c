@@ -97,6 +97,9 @@ void ppp_expose(PppCamera *c, float us, float gain)
  * level had one error, as large as the light of a dark room; one with a level for every frame has their mean. */
 static void nudge(PppCamera *c)
 {
+#ifdef PPP_BURST
+	if (g_getenv("NO_NUDGE")) return;
+#endif
 	const int lines = lrintf(c->tus / c->line_us); c->nudged ^= 1; ppp_set_ctrl(c->sfd, V4L2_CID_EXPOSURE, lines + c->nudged * (lines > 8 ? -1 : 1));
 }
 /* Short times first for hand-held use; whole 10 ms steps avoid lamp flicker.
@@ -310,15 +313,15 @@ static void pattern_learn(Shot *s)
 	pattern->n = MIN(pattern->n + s->npat, 100000); g_autofree char *f = pattern_file(s->m), *dir = g_path_get_dirname(f); g_mkdir_with_parents(dir, 0755); GError *e = NULL; if (!g_file_set_contents(f, (char *) pattern, pattern_size, &e)) { g_message("pattern: %s", e->message); g_error_free(e); }
 	double v = 0; for (size_t i = 0; i < n; i += 101) { double t = CLAMP(pattern->d[i], -600, 600) / 64.; v += t * t; } g_message("pattern: %u frames without light by now, spread %.2f steps", pattern->n, sqrt(v / (n / 101 + 1)));
 }
-/* What one row of a frame has over the other rows, both colours by themselves: its samples against those of the same colour two and four
- * rows above and below, the median over sixteen parts of the row, so that a thing in the picture does not count. */
+/* What one row of a frame has over the other rows, both colours by themselves: its samples against those of the same colour in the twelve
+ * rows above and the twelve below, the median over sixteen parts of the row, so that a thing in the picture does not count. */
 static void rows_seen(const guint16 *f, int w, int h, float (*o)[2])
 {
-	enum { P = 16 }; float (*m)[P][2] = g_malloc(sizeof *m * h); const int part = w / P & ~1;
+	enum { P = 16, R = 24 }; float (*m)[P][2] = g_malloc(sizeof *m * h); const int part = w / P & ~1;
 	for (int y = 0; y < h; y++) for (int p = 0; p < P; p++) { const guint16 *q = f + (size_t) y * w + p * part; guint a = 0, b = 0; for (int x = 0; x < part; x += 2) { a += q[x]; b += q[x + 1]; } m[y][p][0] = a * 2.f / part; m[y][p][1] = b * 2.f / part; }
 	for (int y = 0; y < h; y++) for (int k = 0; k < 2; k++) {
-		if (y < 4 || y >= h - 4) { o[y][k] = 0; continue; }
-		float d[P]; for (int p = 0; p < P; p++) d[p] = m[y][p][k] - .25f * (m[y-4][p][k] + m[y-2][p][k] + m[y+2][p][k] + m[y+4][p][k]); qsort(d, P, sizeof *d, by_float); o[y][k] = .25f * (d[P/2-2] + d[P/2-1] + d[P/2] + d[P/2+1]);
+		float d[P]; const int a = MAX(y - R, y & 1), b = MIN(y + R, h - 2 + (y & 1)); for (int p = 0; p < P; p++) { float t = -m[y][p][k]; for (int z = a; z <= b; z += 2) t += m[z][p][k]; d[p] = m[y][p][k] - t / ((b - a) / 2); }
+		qsort(d, P, sizeof *d, by_float); o[y][k] = .25f * (d[P/2-2] + d[P/2-1] + d[P/2] + d[P/2+1]);
 	}
 	g_free(m);
 }
@@ -330,7 +333,7 @@ static void rows_find(Shot *s, float (**r)[2])
 	double v = 0; float (*mean)[2] = g_malloc0(sizeof *mean * h);
 	for (int y = 0; y < h; y++) for (int k = 0; k < 2; k++) { float a = 0; for (int f = 0; f < n; f++) a += r[f][y][k]; a /= n; for (int f = 0; f < n; f++) v += (r[f][y][k] - a) * (r[f][y][k] - a); mean[y][k] = a; }
 	const float sd = sqrt(v / h / 2 / (n - 1)), most = 2.5f * sd / sqrtf(n); int kept = 0;
-	for (int y = 0; y < h; y++) for (int k = 0; k < 2; k++) { const float stay = fabsf(mean[y][k]) < most ? 0 : mean[y][k]; kept += stay != 0; for (int f = 0; f < n; f++) r[f][y][k] = .8f * CLAMP(r[f][y][k] - stay, -4 * sd, 4 * sd); /* a fifth of it is the noise of the four rows it was held against */ }
+	for (int y = 0; y < h; y++) for (int k = 0; k < 2; k++) { const float stay = fabsf(mean[y][k]) < most ? 0 : mean[y][k]; kept += stay != 0; for (int f = 0; f < n; f++) r[f][y][k] = CLAMP(r[f][y][k] - stay, -4 * sd, 4 * sd); }
 	g_free(mean); g_message("rows: %.2f steps from frame to frame, %d of %d left alone", sd, kept, h * 2);
 }
 /* Front, long shots. All that is not light goes in one step, off samples that nothing has cut or rounded yet: the black level, the
@@ -362,7 +365,7 @@ static void dark_fix(Shot *s)
 		for (int f = 0; f < n; f++) for (int j = 2; j < 18; j += 4) { const guint16 *a = (guint16 *) s->f[f] + (size_t) (y0 + j) * w + x0, *b = a + w; for (int i = 0; i < 16; i += 2) { sum[0] += a[i]; sum[1] += a[i + 1] + b[i]; sum[2] += b[i + 1]; clip |= MAX(a[i + 1], b[i]) > 960; } }
 		if (!clip) for (int c = 0; c < 3; c++) cells[cy * 64 + cx][c] = sum[c] / (float) (n * 32 * (c == 1 ? 2 : 1)) / 4 - DEEP_BLACK / 4.f; }
 	  for (int i = 0; i < 48 * 64; i++) for (int c = 0; c < 3; c++) cells[i][c] *= 3; /* it asks four steps of green of a cell of one frame, a little over one will do here */
-	  float rg, bg; e->light_from_cells(cells, &rg, &bg); g_message("light: %.3f %.3f, the viewfinder said %.3f %.3f", rg, bg, s->rg, s->bg); s->rg = rg; s->bg = bg; }
+	  float rg, bg; e->scene(s->gain * s->push, s->us * s->gain * s->push); /* how dark it is: lamps may be greener than daylight */ e->light_from_cells(cells, &rg, &bg); double all[3] = { 0 }; for (int i = 0; i < 48 * 64; i++) for (int c = 0; c < 3; c++) all[c] += cells[i][c] * 4 / 3 / (47 * 63); g_message("light: %.3f %.3f, the viewfinder said %.3f %.3f; R %.2f G %.2f B %.2f steps", rg, bg, s->rg, s->bg, all[0], all[1], all[2]); s->rg = rg; s->bg = bg; }
 	s->gain *= s->push;
 }
 /* a frame as it is, copied by rows */
