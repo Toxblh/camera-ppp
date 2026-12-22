@@ -304,8 +304,8 @@ static void estimate_light(const uint8_t *raw, int stride, int bps, float *orr, 
 typedef struct { float lens[3][17][W]; } Rows;
 typedef struct { uint16_t *l[5]; int w[5], h[5]; } Pyr;
 typedef struct {
-	atomic_int failed;
-	int n, ref, wide; uint8_t **raw; float shot, read, black; Pyr pyr[MAXN];
+	atomic_int failed, nspecks; uint8_t *mark;
+	int n, ref, wide, deep; uint8_t **raw; float shot, read, black; Pyr pyr[MAXN];
 	float fu[MAXN][TY][TX], fv[MAXN][TY][TX];   /* flow, half-size pixels */
 	float (*trust)[BY][BX]; float shake[MAXN], drop[MAXN], sharp[MAXN];
 	float wb[3], m[9]; Rows *rows;
@@ -593,6 +593,26 @@ static void trust(int i, void *p)
 	for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) { float m = 1; for (int d = -1; d <= 1; d++) for (int c = -1; c <= 1; c++) if (b + d >= 0 && b + d < BY && a + c >= 0 && a + c < BX) m = MIN(m, .25f * (abs(c) + abs(d)) + t[b + d][a + c]); T[b][a] = m; sum += m; }
 	j->drop[i] = sum / (BX * BY); free(t);
 }
+
+#ifdef PPP_FRONT
+/* Pixels that are too bright or too dark in the whole burst, in the dark. The pattern of the sensor takes off what they do every time, but
+ * some change from minute to minute, and what is left of them was as strong as the light: grains of coloured sand. No single frame tells
+ * them from noise, all together do. A small light in the scene reaches the neighbours of other colours as well, a bad pixel does not. */
+static void specks(int t, void *p)
+{
+	Job *j = p; enum { R = 32 }; const int y0 = MAX(t * R, 4), y1 = MIN(t * R + R, H - 4), n = j->n; uint8_t *mark = j->mark;
+	static __thread int32_t sum[R + 8][W]; for (int y = y0 - 4; y < y1 + 4; y++) { int32_t *o = sum[y - y0 + 4]; memset(o, 0, sizeof *sum); for (int i = 0; i < n; i++) { const uint16_t *q = (const uint16_t *) j->raw[i] + (size_t) y * W; for (int x = 0; x < W; x++) o[x] += q[x]; } }
+	const float var = 16 * n;       /* 8-bit units to a sum of 10-bit ones */
+	for (int y = y0; y < y1; y++) { const int32_t *q = sum[y - y0 + 4]; for (int x = 4; x < W - 4; x++) {
+#define FROM(r, x) ({ const int32_t *r_ = (r) + (x); int a = r_[-2], b = r_[2], c = r_[-2 * W], d = r_[2 * W]; (a + b + c + d - MIN(MIN(a, b), MIN(c, d)) - MAX(MAX(a, b), MAX(c, d))) / 2; })
+		const int m = FROM(q, x), d = q[x] - m; if (abs(d) < n * 3) continue; const float s = MAX(m * .25f / n - j->black, 0.f), sd = sqrtf(var * 1.3f * (j->shot * s + j->read)); if (abs(d) < 5 * sd + .1f * 4 * n * s) continue;
+		int e = 0; static const int near[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } }; for (int k = 0; k < 4; k++) { const int32_t *r = q + near[k][1] * W; e += r[x + near[k][0]] - FROM(r, x + near[k][0]); }
+		if (d > 0 ? e > d : e < d) continue; /* the four together: a quarter of it each */
+		mark[(size_t) y * W + x] = 1;
+	} }
+}
+static void specks_off(int i, void *p) { Job *j = p; for (size_t k = 0; k < (size_t) W * H; k++) if (j->mark[k]) { repair(j->raw[i], k, 1, 2, 2 * W); if (!i) atomic_fetch_add(&j->nspecks, 1); } }
+#endif
 
 /* ---- merge ---- */
 #define RX0 ((W / 4 + 8) / 16 * 16)
@@ -1061,7 +1081,13 @@ static void finish_strip(int s, void *p)
 	/* Estimate the variance of structure above the noise floor, then
 	 * average overlapping local fits to avoid printing a box around edges. */
 	float model = j->shot*j->norm*SCALE;
+#ifdef PPP_FRONT
+	/* In the dark, pattern and rows leave half as much again as the merged noise, and no merging makes less of them. At .4 half of
+	 * the flat places passed for texture and kept their grain. */
+	float n2 = (j->deep ? .65f : LUMA_N)*model*j->spread;
+#else
 	float n2 = LUMA_N*model*j->spread;
+#endif
 	float unit_read = j->read*j->norm*SCALE/j->shot;
 	int radius = 3;
 	box_small(Y,A,w,h,radius,T);
@@ -1184,11 +1210,14 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 	double t0 = now_ms(), t1, t2, t3; int status = -1;
 	Job *j = calloc(1, sizeof *j);
 	if (!j) return -1;
-	atomic_init(&j->failed,0);
-	j->n = n; j->wide = shot->bits == 10; j->black = j->wide ? BLACK10*.25f : BLACK;
-	j->raw = frames; noise_params(shot->gain,j->wide,shot->plain,&j->shot,&j->read); j->ev = exp2f(shot->ev); j->fine = shot->superres == 2; j->rgb = rgb; j->trust = malloc(sizeof *j->trust * n);
+	atomic_init(&j->failed,0); atomic_init(&j->nspecks,0);
+	j->n = n; j->wide = shot->bits == 10; j->black = j->wide ? (shot->black10 > 0 ? (float) shot->black10 : BLACK10)*.25f : BLACK;
+	j->deep = shot->black10 > 0; j->raw = frames; noise_params(shot->gain,j->wide,shot->plain,&j->shot,&j->read); j->ev = exp2f(shot->ev); j->fine = shot->superres == 2; j->rgb = rgb; j->trust = malloc(sizeof *j->trust * n);
 	if (!j->trust) goto done;
 	for (int i = 0; i <= 4096; i++) { float v = i / 4095.f; v = MIN(v * v, 1.f); g_srgb[i] = (v <= .0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - .055f) * 255 + .5f; }
+#ifdef PPP_FRONT
+	if (j->deep && n > 3 && !getenv("PPP_NO_SPECKS")) { if (!(j->mark = calloc(W, H))) goto done; par(H/32, specks, j); par(n, specks_off, j); free(j->mark); j->mark = NULL; }
+#endif
 	par(n, prep, j);
 	if (j->failed) goto done;
 	double best = -1; for (int i = 0; i < n; i++) { double z, s = sharpness(j, &j->pyr[i], &z);
@@ -1213,7 +1242,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 #ifdef PROF
 	static const char *nm[] = { "load", "luma", "chroma", "sharpen", "tone" }; for (int i = 0; i < 5; i++) fprintf(stderr, "%s %.0f  ", nm[i], prof[i] / 1e3); fputc('\n', stderr);
 #endif
-	if (rep) { memset(rep, 0, sizeof *rep); rep->reference = j->ref; for (int i = 0; i < n; i++) { rep->used += i == j->ref || j->drop[i] >= .15f; rep->shake = MAX(rep->shake, j->shake[i]); } rep->ms_align = t1 - t0; rep->ms_merge = t2 - t1; rep->ms_finish = t3 - t2; rep->ms_total = t3 - t0; rep->wb_r = rg; rep->wb_b = bg; }
+	if (rep) { memset(rep, 0, sizeof *rep); rep->specks = atomic_load(&j->nspecks); rep->reference = j->ref; for (int i = 0; i < n; i++) { rep->used += i == j->ref || j->drop[i] >= .15f; rep->shake = MAX(rep->shake, j->shake[i]); } rep->ms_align = t1 - t0; rep->ms_merge = t2 - t1; rep->ms_finish = t3 - t2; rep->ms_total = t3 - t0; rep->wb_r = rg; rep->wb_b = bg; }
 	status = 0;
 done:
 	free_pyramids(j);

@@ -29,6 +29,7 @@ char *ppp_camera_describe(PppCamera *c);
 void ppp_camera_shoot(PppCamera *c, const char *path, int orientation, PppMode mode, gboolean keep_raw, PppDone done, gpointer data);
 /* Lens covered: 16 dark frames at full gain, whatever shines is a defect. path in done: summary text. */
 void ppp_camera_calibrate(PppCamera *c, PppDone done, gpointer data);
+void ppp_camera_learn_pattern(PppCamera *c, PppDone done, gpointer data);  /* front: 240 frames without light for the pattern of the sensor; the lens need not be covered, the list of defects stays */
 int ppp_get_pending(void);                            /* photos being developed; they survive ppp_camera_free */
 gboolean ppp_camera_record(PppCamera *c, const char *path, int orientation, GError **error);   /* video mode only */
 void ppp_camera_stop_recording(PppCamera *c, PppDone done, gpointer data);

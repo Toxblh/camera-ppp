@@ -8,3 +8,12 @@ if the control is there, and works without the patch as well.
 Built as a module of its own from the kernel's `drivers/media/i2c/ov8858.c`, installed as
 `/lib/modules/$(uname -r)/updates/luch/ov8858.ko`, then `depmod -a` and a restart. The stock module stays in place: to go
 back, delete that file, `depmod -a`, restart. To be built again for every new kernel.
+
+## Proposal, not tried: hold the black level
+The sensor measures its black level again after every change of exposure or gain (register 0x4000 is 0xf1 in the driver) and then keeps it. Each
+measurement is off by a different fraction of a step for every colour. Frames without light, which should tell the true level, are a change of exposure, so
+they get a level of their own. Camera-PPP averages this over a burst. Holding one level through the burst and the frames without light would remove it.
+
+The driver names two of the bits of 0x4000 only; that bits 5 and 4 are the triggers by gain and by exposure is an assumption. To check it, as root, with
+`tools/level 54 16 14 12` running: `ov-reg 4000 c1`. If the level then stays the same from one block of lines to the next, a control like "Pixel Correction" that
+clears these bits while a burst is taken is worth adding.

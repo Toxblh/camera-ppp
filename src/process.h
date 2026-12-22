@@ -11,12 +11,13 @@ typedef struct {
 	int superres;           /* 2: develop the middle half of the frame on a grid twice as fine */
 	int bits;               /* 0 or 8: uint8_t, 10: native uint16_t with bits 0..9 populated */
 	int plain;              /* front: taken with the sensor's pixel filter off */
+	double black10;         /* black level of 10-bit frames, 0: the sensor's own */
 } PppShot;
 
 #define PPP_LIVE 3              /* bytes_per_sample for memory straight from the camera driver: high 8 bits first, low 2 on top of the second byte */
 
 typedef struct {
-	int used, reference;
+	int used, reference, specks;    /* specks: bad pixels found in the burst itself (front, dark) */
 	double shake;           /* largest frame-to-reference shift, sensor pixels */
 	double ms_align, ms_merge, ms_finish, ms_total;
 	double wb_r, wb_b;
