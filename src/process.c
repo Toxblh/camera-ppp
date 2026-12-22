@@ -842,6 +842,12 @@ static void tone_for(Job *j)
 		j->tone[i] = o + w * (h - o);
 	}
 }
+#ifndef GRAIN_K
+#define GRAIN_K 7.f
+#endif
+#ifndef DOUBT
+#define DOUBT .35f              /* 8-bit steps of luma, after white balance and matrix */
+#endif
 static int analyse(Job *j)
 {
 	j->norm = 1 / WHITE; int w = j->lw = W / DS, h = j->lh = H / DS; size_t n = (size_t) w * h; float *Y = malloc(n * 5 * sizeof *Y);
@@ -855,7 +861,10 @@ static int analyse(Job *j)
 	unsigned bin = 0, rank = (unsigned)(n*.97), count = 0;
 	while (rank >= hist[bin]) rank -= hist[bin++];
 	for (size_t i = 0; i < n; i++) { union { float f; uint32_t u; } v = {Y[i]}; if ((v.u >> 20) == bin) s[count++] = Y[i]; }
-	qsort(s, count, 4, cmpf); float p97 = MAX(s[rank], .02f); j->norm *= j->ev / p97;
+	qsort(s, count, 4, cmpf); float p97 = MAX(s[rank], .02f);
+	/* Where there is next to no light, what would be brightened is noise: the grain left after merging may reach a seventh of white, no more. */
+	{ float grain = GRAIN_K * sqrtf(j->read * j->spread) / (WHITE / SCALE); p97 = sqrtf(p97 * p97 + grain * grain); }
+	j->norm *= j->ev / p97;
 	for (size_t i = 0; i < n; i++) L[i] = flog2(MAX(Y[i] * j->ev / p97, 1e-4f));
 	for (int k = 0; k < 4; k++) {
 		j->ab[k] = malloc(n * sizeof(float));
@@ -903,6 +912,9 @@ static void chroma(const Job *j, int a0, int b0, float *C[3], const float *X, in
 	float *g = Y, *mg = g+hn, *ig = mg+hn, *cc = ig+hn;
 	float *mc = B, *cov = mc+hn, *a = cov+hn, *b = a+hn;
 	float unit = j->norm*SCALE, read = j->read*unit*unit;
+	/* The black level is known to about a third of a 10-bit step per colour. Light no stronger than that has no colour to speak of:
+	 * it came out green. Eyes see no colour there either. */
+	const float doubt = DOUBT*unit;
 	for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) {
 		const float *q = X + 2*y*w + 2*x;
 		g[y*hw+x] = .25f*(q[0]+q[1]+q[w]+q[w+1]);
@@ -965,7 +977,8 @@ static void chroma(const Job *j, int a0, int b0, float *C[3], const float *X, in
 			for (int x = FM/2; x < hw-FM/2; x++) for (int k = 0; k < 2; k++) {
 				int i = y*w+2*x+k, u = x+2*k-1;
 				float ca = .75f*ar[x]+.25f*ar[u], cb = .75f*br[x]+.25f*br[u];
-				float sat = X[i] / (X[i]+2*n2+.0002f+0.50f*sqrtf(read*j->spread));
+				float dim = mg[y1+x]*mg[y1+x]; dim /= dim + doubt*doubt;
+				float sat = dim * X[i] / (X[i]+2*n2+.0002f+0.50f*sqrtf(read*j->spread));
 				/* Do not carry a bright intercept into deep shadow. */
 				float broad = ca*X[i]+cb;
 				broad *= MIN(1.f,2*X[i]/(mg[y1+x]+.0001f));
