@@ -11,12 +11,9 @@ o.write('static const float CAL_M[9] = {%s};\n' % f(M)); o.write('static const f
 o.write('static const float CAL_LAMP[2] = {%s};\n' % f((n[0]/n[1], n[2]/n[1])))
 x, y = c['tone_x'], c['tone_y']; g = np.linspace(-12, 4, 161); o.write('static const float CAL_TONE[161] = {%s}; /* log2 -12..4, step .1 */\n' % f(np.interp(g, x, y)))
 o.write('#define CAL_MID %.3ff\n#define CAL_DETAIL %.3ff\n' % (c['mid'], c['detail']))
-o.write('static const float CAL_SHADE[4] = {%s};\n' % f(np.r_[c['shade_r'], c['shade_b']]))
-S = [a for a in yaml.safe_load(open(L + '/imx258.yaml'))['algorithms'] if 'LensShadingCorrection' in a][0]['LensShadingCorrection']['sets']
-for s in S: print('lsc', s['ct'])
-for name, ct in (('WARM', 2856), ('DAY', 6504)):
-    s = min(S, key=lambda s: abs(s['ct'] - ct)); t = np.stack([np.array(s['r']), (np.array(s['gr']) + s['gb']) / 2, np.array(s['b'])]) / 1024
-    o.write('static const float CAL_LSC_%s[3][289] = {%s};\n' % (name, ',\n'.join('{%s}' % f(q) for q in t)))
+o.write('static const float CAL_SHADE[4] = {%s};\n' % f(np.zeros(4)))
+S = np.load(os.path.dirname(os.path.abspath(__file__)) + '/lens.npz')  # tools/gen-lens.py
+for name in ('WARM', 'DAY'): o.write('static const float CAL_LSC_%s[3][289] = {%s};\n' % (name, ',\n'.join('{%s}' % f(q) for q in S[name.lower()])))
 F = np.load(os.path.dirname(os.path.abspath(__file__)) + '/front-lens.npz')  # tools/gen-front.py
 for name in ('WARM', 'DAY'): o.write('static const float CAL_FRONT_%s[3][289] = {%s};\n' % (name, ',\n'.join('{%s}' % f(q) for q in F[name.lower()])))
 y = np.load(os.path.dirname(__file__) + '/screen.npz')  # tools/chart: this phone in front of a D65 display

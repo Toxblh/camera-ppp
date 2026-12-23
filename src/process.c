@@ -1188,6 +1188,11 @@ static int merge(Job *j)
 	double spread = 0;
 	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) spread += j->power[y][x];
 	j->spread = spread/(BX*BY);
+#ifndef PPP_FRONT   /* the front filters were set by eye on corners lifted already */
+	/* The lens correction lifts the sides up to threefold and the noise with them: photons as the gain (against the lifted light), read noise
+	 * as its square. The filters only ask how much noisier a place is than the average. */
+	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) { const float g = g_lsc[1][(y * 16 + BY / 2) / (BY - 1) * 17 + (x * 16 + BX / 2) / (BX - 1)]; j->power[y][x] *= g * sqrtf(g); }
+#endif
 	for (int c = 0; c < 3; c++) {
 		free(j->mrg[c]); j->mrg[c] = j->clean[c]; j->clean[c] = NULL;
 	}
