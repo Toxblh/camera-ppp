@@ -16,11 +16,11 @@ static size_t after_head(const uint8_t *j, size_t n) { size_t i = 2; while (i + 
 uint8_t *ultrahdr_join(const uint8_t *photo, size_t np, const uint8_t *map, size_t nm, float stops, size_t *size)
 {
 	if (np < 4 || nm < 4) return NULL; Out o = { malloc(np + nm + 8192), 0 }, m = { malloc(nm + 4096), 0 }; if (!o.p || !m.p) { free(o.p); free(m.p); return NULL; }
-	char x[2048]; int k;
+	char x[2048]; int k; const int S = lrintf(stops * 10000); /* whole numbers: %f writes a comma under a Russian locale, and readers want a point */
 	/* ---- the map with its numbers: gain = stops * value, both offsets 1/64, full effect on a screen that has that much headroom */
-	k = snprintf(x, sizeof x, "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\" hdrgm:GainMapMin=\"0\" hdrgm:GainMapMax=\"%.4f\" hdrgm:Gamma=\"1\" hdrgm:OffsetSDR=\"0.015625\" hdrgm:OffsetHDR=\"0.015625\" hdrgm:HDRCapacityMin=\"0\" hdrgm:HDRCapacityMax=\"%.4f\" hdrgm:BaseRenditionIsHDR=\"False\"/></rdf:RDF></x:xmpmeta>", stops, stops);
+	k = snprintf(x, sizeof x, "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\" hdrgm:GainMapMin=\"0\" hdrgm:GainMapMax=\"%d.%04d\" hdrgm:Gamma=\"1\" hdrgm:OffsetSDR=\"0.015625\" hdrgm:OffsetHDR=\"0.015625\" hdrgm:HDRCapacityMin=\"0\" hdrgm:HDRCapacityMax=\"%d.%04d\" hdrgm:BaseRenditionIsHDR=\"False\"/></rdf:RDF></x:xmpmeta>", S / 10000, S % 10000, S / 10000, S % 10000);
 	size_t h = after_head(map, nm); put(&m, map, h); segment(&m, 0xe1, XMP, sizeof XMP, x, k);
-	{ uint8_t b[80]; Out i = { b, 0 }; const uint32_t S = lrintf(stops * 10000); u16(&i, 0); u16(&i, 0); b[i.n++] = 0x40; /* one channel, in the photo's own primaries */
+	{ uint8_t b[80]; Out i = { b, 0 }; u16(&i, 0); u16(&i, 0); b[i.n++] = 0x40; /* one channel, in the photo's own primaries */
 	  u32(&i, 0); u32(&i, 1); u32(&i, S); u32(&i, 10000);                                   /* headroom of the photo and of the HDR rendition */
 	  u32(&i, 0); u32(&i, 1); u32(&i, S); u32(&i, 10000); u32(&i, 1); u32(&i, 1); u32(&i, 1); u32(&i, 64); u32(&i, 1); u32(&i, 64); segment(&m, 0xe2, ISO, sizeof ISO, b, i.n); }
 	put(&m, map + h, nm - h);
