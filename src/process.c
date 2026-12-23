@@ -902,8 +902,8 @@ static float light_of(float L) { return flog2(powf((L + 16) / 116, 3)); }
 /* Two curves, light (stops from the 97th percentile) to L*. Where windows or street lamps reach stops over the rest: read off a Pixel's
  * photo of the same yard at night, the middle dark, the top third of the scale kept for the lights, as many stops as they need. In plain
  * rooms nothing needs that reserve: whites are white there, and the last two stops, where most of a room lies, are not squeezed together.
- * dark: where the darkest half percent of the picture lies. Stray light and lifted noise left it grey; it is taken off as light, but no
- * more than a little: a scene may have nothing black in it. */
+ * dark: where the darkest half percent of the picture lies. Stray light and lifted noise left it grey; half of it is taken off as light,
+ * and no more than a little: a scene may have nothing black in it, or a whole room in the shade before a bright window. */
 static void tone_for(Job *j, float dark)
 {
 	static const float at[][3] = { { -5.1f, 5, 4.5f }, { -4.4f, 11, 10 }, { -3.6f, 20, 19 }, { -2.9f, 28, 30 }, { -2.1f, 38, 46 }, { -1.4f, 50, 60.5f }, { -.6f, 61, 75.5f }, { .1f, 69, 85 } }; enum { K = sizeof at / sizeof *at };
@@ -916,7 +916,7 @@ static void tone_for(Job *j, float dark)
 		else { while (x > at[k+1][0]) k++; y[i] = light_of(l[k] + (l[k+1] - l[k]) * (x - at[k][0]) / (at[k+1][0] - at[k][0])); }
 		y[i] = fexp2(y[i]);
 	}
-	const float veil = CLAMP(y[(int) CLAMP((dark + 12) * 10, 0.f, 160.f)] - .002f, 0.f, .006f);
+	const float veil = MIN(.5f * y[(int) CLAMP((dark + 12) * 10, 0.f, 160.f)], .004f);
 	for (int i = 0; i <= 160; i++) j->tone[i] = flog2(MAX(y[i] - veil * (1 - y[i]), y[i] * .1f));
 }
 #ifndef GRAIN_K
