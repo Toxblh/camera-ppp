@@ -53,12 +53,10 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
 #define LUMA_N .2f
 #define MATRIX CAL_FRONT_M       /* fitted in lamp light (tools/fit-front.py), its neutral point is that lamp */
 #define MATRIX_DAY CAL_FRONT_M_DAY   /* the factory's, neutral is neutral */
-/* colour response against the rear sensor: light estimates are kept in rear terms */
+/* colour response against the rear sensor: light estimates are kept in rear terms, and white is what was seen as the light. The lamp's matrix used
+ * to have a white of its own, 1.168 and 1.005: with what the estimate says of the same lamp that made whites violet. */
 #define SEE_R 1.13f
 #define SEE_B 1.14f
-/* and what the lamp's matrix takes for white; without this difference by day a white wall came out cyan */
-#define GAIN_R (SEE_R + (1.168f - SEE_R) * warm)
-#define GAIN_B (SEE_B + (1.005f - SEE_B) * warm)
 /* Plausible lights, in rear terms: warm lamp, D50, blue sky. The factory's whites (HZ, A, TL84, D50, D65), brought to this module by the white in its
  * memory, lie within 4 % of this line; from the rear camera's line they were 9 to 20 % off, which passed for a green tint. */
 #define LIGHTS { { logf(.86f), logf(.35f) }, { logf(.51f), logf(.538f) }, { logf(.39f), logf(.74f) } }
@@ -89,8 +87,6 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
 #define MATRIX_DAY CAL_DAY
 #define SEE_R 1.f
 #define SEE_B 1.f
-#define GAIN_R 1.f
-#define GAIN_B 1.f
 #define LSC_WARM CAL_LSC_WARM
 #define LSC_DAY CAL_LSC_DAY
 #define LIGHTS { { logf(.86f), logf(.35f) }, { logf(CAL_WHITE_DAY[0]), logf(CAL_WHITE_DAY[1]) }, { logf(.48f), logf(.90f) } }
@@ -243,7 +239,7 @@ static void color(float rg, float bg, float m[9], float g[3])
 {
 	/* keep some of the warmth of lamp light, as the reference phone does */
 	float warm = CLAMP(1 - (.80f - warmth(rg, bg)) / .2f, 0.f, 1.f);
-	for (int i = 0; i < 9; i++) m[i] = MATRIX[i] * warm + MATRIX_DAY[i] * (1 - warm); g[0] = (1 + .09f * warm) / (rg * GAIN_R); g[1] = 1; g[2] = (1 - .09f * warm) / (bg * GAIN_B);
+	for (int i = 0; i < 9; i++) m[i] = MATRIX[i] * warm + MATRIX_DAY[i] * (1 - warm); g[0] = (1 + .09f * warm) / (rg * SEE_R); g[1] = 1; g[2] = (1 - .09f * warm) / (bg * SEE_B);
 }
 
 static void light_from_cells(const float cells[48 * 64][3], float *orr, float *obb)
@@ -1296,11 +1292,15 @@ static int merge(Job *j)
 	double spread = 0;
 	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) spread += j->power[y][x];
 	j->spread = spread/(BX*BY);
-#ifndef PPP_FRONT   /* the front filters were set by eye on corners lifted already */
 	/* The lens correction lifts the sides up to threefold and the noise with them: photons as the gain (against the lifted light), read noise
-	 * as its square. The filters only ask how much noisier a place is than the average. */
-	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) { const float g = g_lsc[1][(y * 16 + BY / 2) / (BY - 1) * 17 + (x * 16 + BX / 2) / (BX - 1)]; j->power[y][x] *= g * sqrtf(g); }
+	 * as its square. The filters only ask how much noisier a place is than the average. For the front camera the plain gain: it leaves
+	 * the corners with as little grain, and the root more began to cost fur its hairs. */
+#ifdef PPP_FRONT
+#define LIFTED(g) (g)
+#else
+#define LIFTED(g) ((g) * sqrtf(g))
 #endif
+	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) { const float g = g_lsc[1][(y * 16 + BY / 2) / (BY - 1) * 17 + (x * 16 + BX / 2) / (BX - 1)]; j->power[y][x] *= LIFTED(g); }
 	for (int c = 0; c < 3; c++) {
 		free(j->mrg[c]); j->mrg[c] = j->clean[c]; j->clean[c] = NULL;
 	}
