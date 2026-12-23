@@ -108,8 +108,8 @@ static void nudge(PppCamera *c)
 void ppp_program(PppCamera *c, float ev, float tmax, float *us, float *gain)
 {
 	const float least = PPP_LEAST_GAIN(c);
-	/* in daylight take more light at a lower gain, as long as the time stays short: when something moves, shorter still */
-	if (ev < 10000) *us = MAX(MIN(ev / least, (tmax > 10000 ? 100 : 40) * sqrtf(ev)), 40); else { *us = 10000; while (*us < tmax && ev / *us > 6) *us += 10000; if (ev / *us > 28) *us = MIN(ceilf(ev / 28 / 10000) * 10000, 60000); }
+	/* in daylight take more light at a lower gain, as long as the time stays short: before a fast hand or subject shorter still */
+	if (ev < 10000) *us = MAX(MIN(ev / least, (tmax < 10000 ? 40 : 100) * sqrtf(ev)), 40); else { *us = 10000; while (*us < tmax && ev / *us > 6) *us += 10000; if (ev / *us > 28) *us = MIN(ceilf(ev / 28 / 10000) * 10000, 60000); }
 	*gain = CLAMP(ev / *us, least, 16);
 }
 float ppp_slide(const guint16 *a, const guint16 *b, int n, int R, int *sure)
@@ -149,7 +149,7 @@ static void movement(PppCamera *c, const Buf *b, double ms)
 	c->sx += .06f * (c->px - c->sx); c->sy += .06f * (c->py - c->sy);
 	memcpy(c->prow, r, sizeof r); memcpy(c->pcol, k, sizeof k); memcpy(c->ppart, pc, sizeof pc); memcpy(c->rpart, pr, sizeof pr); c->pvalid = !c->settle;
 	/* keep the smear near two pixels; lengthen only after half a second of calm */
-	const float fast = MAX(c->speed, c->apart); float t = fast > .11f ? 10000 : fast > .06f ? 20000 : 30000; if (t < c->tmax) { c->tmax = t; c->calm = 0; } else if (t > c->tmax) { if (++c->calm > 15) { c->tmax += 10000; c->calm = 0; } } else c->calm = 0;
+	const float fast = MAX(c->speed, c->apart); float t = fast > .25f ? 5000 /* counts in daylight only, see ppp_program: an ordinary hand smears less than a pixel there */ : fast > .11f ? 10000 : fast > .06f ? 20000 : 30000; if (t < c->tmax) { c->tmax = t; c->calm = 0; } else if (t > c->tmax) { if (++c->calm > 15) { c->tmax = MIN(c->tmax + 10000, t); c->calm = 0; } } else c->calm = 0;
 }
 static void meter(PppCamera *c, Buf *b)
 {
@@ -194,7 +194,7 @@ static gboolean long_plan(PppCamera *c, Shot *s)
 	const float ev = MAX(c->tus * c->tgain, c->tev) /* the viewfinder may be at its limit: tev is what the scene asks for */, hand = t >= 0 && t < .012f ? t /* on a table: what else the picture saw was noise */ : hypotf(c->speed, MAX(t, 0));
 	/* About 2 px of smear: 20 ms in a hand, 10 when it follows somebody or somebody moves, as long as the gain suffices. Longer than the
 	 * picture alone can answer for only when the gyroscope finds the phone at rest; a face is never quite still. */
-	const float most = s->face ? 66000 : t >= 0 ? 330000 : s->tripod ? 200000 : 120000; float us = CLAMP(ev / (s->tripod ? 1.5f : 4), 40.f, CLAMP(2000 / MAX(MAX(hand, c->apart), .001f), CLAMP(ceilf(ev / 170000) * 10000, 10000, 30000), most));
+	const float most = s->face ? 66000 : t >= 0 ? 330000 : s->tripod ? 200000 : 120000; float us = CLAMP(ev / (s->tripod ? 1.5f : 4), 40.f, CLAMP(2000 / MAX(MAX(hand, s->tripod ? 0 /* long frames were asked for, whoever walks past */ : c->apart), .001f), CLAMP(ceilf(ev / 170000) * 10000, 10000, 30000), most));
 	if (us > 10000) us = floorf(us / 10000) * 10000; /* whole flickers of a lamp */
 	s->target = ev / us > 7 ? 20 : s->tripod ? 16 : 14;
 	float gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); if (s->deep) { s->push = MAX(gain / DEEP_GAIN, 1); gain = MIN(gain, DEEP_GAIN); }
@@ -744,7 +744,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 	if (mode != PPP_MODE_PHOTO) { /* night: more light, still short enough for hands; tripod: low gain, long times */
 		s->tripod = mode == PPP_MODE_TRIPOD; s->face = face; s->target = 20; s->plan = 1; if (c->m->front) { s->deep = TRUE; s->nblack = NBLACK_FRONT; } s->fixed = TRUE; c->want = s; c->wskip = 1; /* time and gain follow in long_plan */
 		/* the gyroscope is asked only where it can lengthen the frames: it costs .15 s */
-		if (c->speed < .1f && c->tev > (s->tripod ? 60000 : 160000) && !face) c->gyro = gyro_open();
+		if (s->tripod ? c->tev > 60000 : c->speed < .1f && c->tev > 160000 && !face) c->gyro = gyro_open();
 		/* in the dark the phase says little: go through the distances once, by contrast, before the light is changed */
 		/* focus found for another view is no focus: the phone has turned away since, or it was long ago */
 		const gboolean stale = c->fstate != PPP_FOCUS_LOCKED || hypotf(c->px - c->lockx, c->py - c->locky) > 400 || c->lost > 3 || c->last - c->locked_at > 20 * G_USEC_PER_SEC; g_message("focus found %.1f s and %.0f px ago", (c->last - c->locked_at) / 1e6, hypotf(c->px - c->lockx, c->py - c->locky));
