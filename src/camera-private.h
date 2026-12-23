@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <linux/media.h>
 #include <linux/v4l2-subdev.h>
@@ -49,7 +50,7 @@ typedef struct { guint8 *map; size_t len; int fd; float us, gain; int focus; gui
 #define DEEP_BLACK 64       /* where dark_fix puts black: at the sensor's own 16 every twelfth sample of a dark frame hits zero */
 #define DEEP_GAIN 7.95f     /* all of the analogue gain and none of the digital */
 #define PATCHES (32 * 24)
-typedef struct Shot { guint8 *f[32]; int n, target; gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ gboolean deep; float push; int nblack; /* front, long shots: frames as the sensor gave them, brightened by push in dark_fix */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; int mb; int shorts, nshort; /* frames of less light wanted after the burst and taken so far: f[n] and on */ gboolean brief; /* they are being taken */ float sus, sgain; float then_us, then_gain; /* exposure to be set once the lens has found its place */ gint parts; /* what is still to come before it can be developed */ float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk, learn; guint16 *pat; int npat; /* sum of frames without light, see pattern_learn; learn: how many of them more than NBLACK */ float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
+typedef struct Shot { guint8 *f[32]; int n, target; gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ gboolean deep; float push; int nblack; /* front, long shots: frames as the sensor gave them, brightened by push in dark_fix */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; int mb; int shorts, nshort; /* frames of less light wanted after the burst and taken so far: f[n] and on */ gboolean brief; /* they are being taken */ float sus, sgain; float then_us, then_gain; /* exposure to be set once the lens has found its place */ gint parts; /* what is still to come before it can be developed */ float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk, learn; guint16 *pat; int npat; /* sum of frames without light, see pattern_learn; learn: how many of them more than NBLACK */ float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; gint64 when; /* date for the EXIF */ gboolean drafted; /* there is a draft at path */ } Shot;
 
 /* what the viewfinder needs of the newest frame, under a lock of its own */
 typedef struct { gboolean ok; int id; float gain, mean, level, white, rg, bg, step, px, py, sx, sy; } View;
@@ -71,7 +72,7 @@ struct _PppCamera {
 	guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy, step; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
 	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev;
 	int steadiness;
-	PppQuick quick; gpointer quick_data;
+	PppQuick quick; gpointer quick_data; PppDrafted drafted; gpointer drafted_data;
 	/* GL */
 	float lookm[9]; gboolean looked; int drawn; gint64 drawn_at; guint hist[2], hfb[2], ntex, nfb, clean, dark; int hw, hh, hnow, hrot; float hzoom; guint tex[NBUF], prog, lens, tone, vao; EGLImage img[NBUF]; gboolean gl;
 };

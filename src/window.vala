@@ -632,6 +632,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		try {
 			camera = new Ppp.Camera (front, mode == VIDEO);
 			camera.set_quick (show_quick);
+			camera.set_drafted (drafted);
 		} catch (Error e) {
 			fail (e.message);
 			return;
@@ -803,9 +804,21 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 			}
 			if (error != null)
 				toasts.add_toast (new Adw.Toast (error));
-			else
+			if (FileUtils.test (p, FileTest.EXISTS)) /* after a failure: the draft */
 				show_last.begin (p);
+			else if (p == last_path) { /* deleted in the gallery before it was ready, or broken off */
+				last_path = null;
+				last.sensitive = false;
+				thumb.custom_image = null;
+				find_last.begin ();
+			}
 		});
+	}
+
+	/* from here on there is something to open */
+	private void drafted (string path) {
+		last_path = path;
+		last.sensitive = true;
 	}
 
 	private void film () {
@@ -854,6 +867,8 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 	}
 
 	private async void show_last (string path) {
+		if (last_path != null && Path.get_dirname (path) == Path.get_dirname (last_path) && path < last_path)
+			return; /* a newer one was taken meanwhile */
 		try {
 			var stream = yield File.new_for_path (path).read_async ();
 			var pix = yield new Gdk.Pixbuf.from_stream_at_scale_async (stream, 216, 216, true, null);

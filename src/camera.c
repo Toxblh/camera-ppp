@@ -418,35 +418,48 @@ static void pack(const Model *m, const guint8 *map, int stride, guint8 *dst)
 static gint pending, pending_mb;   /* photos in work, and the memory their frames take */
 static void put(GByteArray *a, guint32 v, int n) { while (n--) { guint8 b = v; g_byte_array_append(a, &b, 1); v >>= 8; } }
 static void entry(GByteArray *a, int tag, int type, guint32 count, guint32 v) { put(a, tag, 2); put(a, type, 2); put(a, count, 4); put(a, v, 4); }
-static GByteArray *exif(const Shot *s)
+static GByteArray *exif(const Shot *s, gboolean draft)
 {
-	GByteArray *a = g_byte_array_new(); g_autoptr(GDateTime) t = g_date_time_new_now_local(); g_autofree char *d = g_date_time_format(t, "%Y:%m:%d %c->h:%M:%S");
+	GByteArray *a = g_byte_array_new(); g_autoptr(GDateTime) t = g_date_time_new_from_unix_local(s->when); /* of the shutter: draft and photo must not differ, the gallery sorts by it */ g_autofree char *d = g_date_time_format(t, "%Y:%m:%d %H:%M:%S");
 	g_byte_array_append(a, (const guint8 *) "Exif\0\0II*\0", 10); put(a, 8, 4);
-	enum { DATA = 8 + 2 + 5 * 12 + 4, SUB = DATA + 8 + 16 + 20, SDATA = SUB + 2 + 5 * 12 + 4 };
-	put(a, 5, 2); entry(a, 0x10f, 2, 7, DATA); entry(a, 0x110, 2, 14, DATA + 8); entry(a, 0x112, 3, 1, s->orient); entry(a, 0x132, 2, 20, DATA + 24); entry(a, 0x8769, 4, 1, SUB); put(a, 0, 4);
-	char mk[8] = "PINE64", md[16] = "PinePhone Pro"; g_byte_array_append(a, (guint8 *) mk, 8); g_byte_array_append(a, (guint8 *) md, 16); g_byte_array_append(a, (guint8 *) d, 20);
+	const int DATA = 8 + 2 + (5 + draft) * 12 + 4, SUB = DATA + 8 + 16 + 20 + (draft ? 20 : 0), SDATA = SUB + 2 + 5 * 12 + 4;
+	put(a, 5 + draft, 2); if (draft) entry(a, 0x10e, 2, sizeof PPP_DRAFT, DATA + 44); entry(a, 0x10f, 2, 7, DATA); entry(a, 0x110, 2, 14, DATA + 8); entry(a, 0x112, 3, 1, s->orient); entry(a, 0x132, 2, 20, DATA + 24); entry(a, 0x8769, 4, 1, SUB); put(a, 0, 4);
+	char mk[8] = "PINE64", md[16] = "PinePhone Pro"; g_byte_array_append(a, (guint8 *) mk, 8); g_byte_array_append(a, (guint8 *) md, 16); g_byte_array_append(a, (guint8 *) d, 20); if (draft) { char mark[20] = PPP_DRAFT; g_byte_array_append(a, (guint8 *) mark, 20); }
 	put(a, 5, 2); entry(a, 0x829a, 5, 1, SDATA); entry(a, 0x829d, 5, 1, SDATA + 8); entry(a, 0x8827, 3, 1, MIN(65535, lrint(s->gain * 100))); entry(a, 0x9003, 2, 20, SDATA + 24); entry(a, 0x920a, 5, 1, SDATA + 16); put(a, 0, 4);
 	put(a, lrint(s->us), 4); put(a, 1000000, 4); put(a, s->m->fnumber, 4); put(a, 10, 4); put(a, s->m->focal, 4); put(a, 100, 4); g_byte_array_append(a, (guint8 *) d, 20); return a;
 }
 /* one JPEG in memory: channels 3 (colour, full detail, with the photo's data) or 1 */
-static guint8 *pack_jpeg(const Shot *s, const guint8 *px, int channels, size_t line, int w, int h, int quality, unsigned long *size)
+static guint8 *pack_jpeg(const Shot *s, const guint8 *px, int channels, size_t line, int w, int h, int quality, gboolean draft, unsigned long *size)
 {
 	struct jpeg_compress_struct c; struct jpeg_error_mgr e; guint8 *out = NULL; *size = 0; c.err = jpeg_std_error(&e); jpeg_create_compress(&c); jpeg_mem_dest(&c, &out, size);
-	c.image_width = w; c.image_height = h; c.input_components = channels; c.in_color_space = channels == 3 ? JCS_RGB : JCS_GRAYSCALE; jpeg_set_defaults(&c); jpeg_set_quality(&c, quality, TRUE); c.comp_info[0].h_samp_factor = c.comp_info[0].v_samp_factor = 1; jpeg_start_compress(&c, TRUE);
-	if (channels == 3) { GByteArray *x = exif(s); jpeg_write_marker(&c, JPEG_APP0 + 1, x->data, x->len); g_byte_array_unref(x); }
+	c.image_width = w; c.image_height = h; c.input_components = channels; c.in_color_space = channels == 3 ? JCS_RGB : JCS_GRAYSCALE; jpeg_set_defaults(&c); jpeg_set_quality(&c, quality, TRUE); if (draft) c.dct_method = JDCT_IFAST; else c.comp_info[0].h_samp_factor = c.comp_info[0].v_samp_factor = 1; jpeg_start_compress(&c, TRUE);
+	if (channels == 3) { GByteArray *x = exif(s, draft); jpeg_write_marker(&c, JPEG_APP0 + 1, x->data, x->len); g_byte_array_unref(x); }
 	while (c.next_scanline < c.image_height) { JSAMPROW r = (JSAMPROW) px + c.next_scanline * line; jpeg_write_scanlines(&c, &r, 1); }
 	jpeg_finish_compress(&c); jpeg_destroy_compress(&c); return out;
+}
+/* Beside its place first, so that nobody sees half a photo. A draft that is gone from there was deleted: what it stood for does not come back. */
+static gboolean put_file(const Shot *s, const guint8 *d, size_t n)
+{
+	g_autofree char *tmp = g_strconcat(s->path, ".part", NULL); FILE *f = fopen(tmp, "wb"); gboolean ok = f && fwrite(d, 1, n, f) == n; if (f) ok = fclose(f) == 0 && ok;
+	if (ok && s->drafted && access(s->path, F_OK)) { g_message("deleted before it was ready: %s", s->path); unlink(tmp); return TRUE; }
+	if (ok && rename(tmp, s->path) == 0) return TRUE; const int e = errno; unlink(tmp); errno = e; return FALSE;
+}
+/* No photo will replace the draft: it is the photo now and must not promise a better one. */
+static void unmark(const Shot *s)
+{
+	char b[1024]; int f = s->drafted ? open(s->path, O_RDWR | O_CLOEXEC) : -1; if (f < 0) return; const ssize_t n = pread(f, b, sizeof b, 0); const char *at = n > 0 ? memmem(b, n, PPP_DRAFT, strlen(PPP_DRAFT)) : NULL;
+	if (at) { char blank[] = PPP_DRAFT; memset(blank, ' ', sizeof blank - 1); if (pwrite(f, blank, sizeof blank - 1, at - b) < 0) g_message("draft: %s", g_strerror(errno)); } close(f);
 }
 /* rep: may be NULL; its gain map makes the photo shine on HDR screens */
 static gboolean write_jpeg(const Shot *s, const guint8 *rgb, const PppReport *rep)
 {
 	const int W = s->m->eng->out_w, H = s->m->eng->out_h; const double cut = s->zoom >= 1.95 ? s->zoom / 2 : s->zoom; /* the fine grid already covers the middle half */
-	const int w = (int) (W / cut) & ~7, h = (int) (H / cut) & ~7, x0 = (W - w) / 2, y0 = (H - h) / 2; unsigned long n, m; guint8 *out = pack_jpeg(s, rgb + ((size_t) y0 * W + x0) * 3, 3, (size_t) W * 3, w, h, 93, &n);
+	const int w = (int) (W / cut) & ~7, h = (int) (H / cut) & ~7, x0 = (W - w) / 2, y0 = (H - h) / 2; unsigned long n, m; guint8 *out = pack_jpeg(s, rgb + ((size_t) y0 * W + x0) * 3, 3, (size_t) W * 3, w, h, 93, FALSE, &n);
 	if (rep && rep->gain) {
-		const int gw = rep->gain_w * (gint64) w / W, gh = rep->gain_h * (gint64) h / H; guint8 *map = pack_jpeg(s, rep->gain + (size_t) ((rep->gain_h - gh) / 2) * rep->gain_w + (rep->gain_w - gw) / 2, 1, rep->gain_w, gw, gh, 88, &m); size_t all; guint8 *both = ultrahdr_join(out, n, map, m, rep->gain_max, &all);
+		const int gw = rep->gain_w * (gint64) w / W, gh = rep->gain_h * (gint64) h / H; guint8 *map = pack_jpeg(s, rep->gain + (size_t) ((rep->gain_h - gh) / 2) * rep->gain_w + (rep->gain_w - gw) / 2, 1, rep->gain_w, gw, gh, 88, FALSE, &m); size_t all; guint8 *both = ultrahdr_join(out, n, map, m, rep->gain_max, &all);
 		free(map); if (both) { free(out); out = both; n = all; }
 	}
-	g_autofree char *tmp = g_strconcat(s->path, ".part", NULL); FILE *f = fopen(tmp, "wb"); gboolean ok = f && fwrite(out, 1, n, f) == n; if (f) ok = fclose(f) == 0 && ok; free(out); return ok && rename(tmp, s->path) == 0;
+	const gboolean ok = put_file(s, out, n); free(out); return ok;
 }
 static gboolean finished(gpointer p)
 {
@@ -499,7 +512,7 @@ static void work(gpointer p, gpointer data)
 	}
 	if (s->nshort) { in.shorts = s->nshort; in.less = s->us * s->gain / (s->sus * s->sgain); in.short_gain = s->sgain; }
 	if (!rgb || e->develop(s->f, s->n + s->nshort, &in, rgb, &r)) s->error = g_strdup("Не хватило памяти для обработки"); else if (!write_jpeg(s, rgb, &r)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
-	for (int i = 0; i < s->n + s->nshort; i++) g_free(s->f[i]);
+	if (s->error) unmark(s); for (int i = 0; i < s->n + s->nshort; i++) g_free(s->f[i]);
 	free(r.gain); g_free(rgb); s->used = r.used; s->secs = (g_get_monotonic_time() - s->t0) / 1e6;
 	g_message("shot: %d/%d frames, %.0f us x%.1f, shake %.1f px, align %.0f merge %.0f finish %.0f ms, saved after %.1f s", r.used, s->n, s->us, s->gain, r.shake, r.ms_align, r.ms_merge, r.ms_finish, s->secs);
 	if (s->nshort) g_message("short frames: %d of %.0f us x%.2f, %.1f times less, %.3f %% of the photo", s->nshort, s->sus, s->sgain, in.less, r.burnt * 100);
@@ -511,8 +524,13 @@ static void submit(Shot *s)
 {
 	static GThreadPool *pool; static gsize once; if (g_once_init_enter(&once)) { pool = g_thread_pool_new(work, NULL, 1, TRUE, NULL); g_once_init_leave(&once, 1); } g_thread_pool_push(pool, s, NULL);
 }
-/* the burst and its short frames may come on two threads: whoever is last hands the shot over */
-static void part_done(Shot *s) { if (g_atomic_int_dec_and_test(&s->parts)) submit(s); }
+/* The burst, its short frames and the draft may come on three threads: whoever is last hands the shot over. So the frames stay whole
+ * while the draft is made of them, and a draft is never later than the photo. A shot that was broken off leaves nothing. */
+static void part_done(Shot *s)
+{
+	if (!g_atomic_int_dec_and_test(&s->parts)) return; if (!s->error) { submit(s); return; }
+	for (int i = 0; i < s->n + s->nshort; i++) g_free(s->f[i]); g_free(s->seen); g_free(s->pat); if (s->drafted) unlink(s->path); g_idle_add(finished, s);
+}
 /* The burst is there; now a few frames of less light for what is burnt out in it. Less gain first, that holds more light a
  * pixel; then less time, in whole 10 ms steps where lamps could flicker. With the lock held. */
 static void brief(PppCamera *c, Shot *s, float us, float gain)
@@ -525,20 +543,56 @@ static void brief(PppCamera *c, Shot *s, float us, float gain)
 /* what the photo will roughly look like, long before it is developed */
 typedef struct { GBytes *rgb; int w, h, orient; PppQuick fn; gpointer data; } Quick;
 static gboolean quick_done(gpointer p) { Quick *q = p; q->fn(q->rgb, q->w, q->h, q->orient, q->data); g_bytes_unref(q->rgb); g_free(q); return G_SOURCE_REMOVE; }
-static void quick(PppCamera *c, const Shot *s, const guint8 *frame, float white, const float *over)
+/* From one frame, four sites of every colour a pixel, curve as in the viewfinder; white is found in the frame as develop does it, a night
+ * shot has more light than the viewfinder had. d: samples a pixel each way, without zoom. */
+static guint8 *rough(const Shot *s, const guint8 *frame, const float *over, int d, int *pw, int *ph)
 {
-	if (!c->quick) return; const guint16 *raw = (const guint16 *) frame; const PppEngine *e = s->m->eng; const int d = 16; int zw = e->w / s->zoom, zh = e->h / s->zoom, st = MAX(2, (int) (d / s->zoom) & ~1), w = zw / st, h = zh / st, x0 = (e->w - zw) / 2 & ~1, y0 = (e->h - zh) / 2 & ~1;
-	guint8 *o = g_malloc(w * h * 3), *q = o; float m[9], g[3], k = exp2f(s->ev) / MAX(white, .015f) / 239; e->color(s->rg, s->bg, m, g);
-	for (int y = 0; y < h; y++) for (int x = 0; x < w; x++, q += 3) {
-		float v[3] = { 0 }; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) { const guint16 *r = raw + (size_t) MIN(y0 + y * st + i * (st / 2 & ~1), e->h - 2) * e->w + MIN(x0 + x * st + j * (st / 2 & ~1), e->w - 2); v[0] += r[0]; v[1] += (r[1] + r[e->w]) * .5f; v[2] += r[e->w + 1]; }
-		if (over) { v[0] -= over[0] * 4; v[1] -= (over[1] + over[2]) * 2; v[2] -= over[3] * 4; }
-		int li = (y0 + y * st) * 16 / e->h * 17 + (x0 + x * st) * 16 / e->w; for (int i = 0; i < 3; i++) v[i] = MAX(v[i] / 16 - e->black10 / 4, 0) * g[i] * e->lens_table(i)[li] * k;
-		float p[3]; for (int i = 0; i < 3; i++) p[i] = MAX(m[3*i] * v[0] + m[3*i+1] * v[1] + m[3*i+2] * v[2], 0); float l = .2126f * p[0] + .7152f * p[1] + .0722f * p[2] + 1e-4f, t = CLAMP((log2f(l) + 12) * 10, 0, 159.9f), f = exp2f(CAL_TONE[(int) t]) / l;
-		for (int i = 0; i < 3; i++) q[i] = CLAMP(powf(MIN(p[i] * f, 1), 1 / 2.2f) * 255, 0, 255);
+	const guint16 *raw = (const guint16 *) frame; const PppEngine *e = s->m->eng; const int zw = e->out_w / s->zoom + .5, zh = e->out_h / s->zoom + .5, st = MAX(2, (int) (d / s->zoom + .5) & ~1), in = st / 2 & ~1, w = *pw = zw / st, h = *ph = zh / st, x0 = (e->w - zw) / 2 & ~1, y0 = (e->h - zh) / 2 & ~1;
+	guint8 *o = g_malloc((size_t) w * h * 3), *q = o, gamma[1025]; float m[9], g[3], curve[1025], lens[3][17], light[48 * 64], black[3]; e->color(s->rg, s->bg, m, g);
+	/* curve: what light is multiplied with, by the top bits of its float, 64 steps a stop from 2^-12 */
+	for (int i = 0; i <= 1024; i++) { float L = (i >> 6) + log2f(1 + ((i & 63) + .5f) / 64) - 12, t = CLAMP((L + 12) * 10, 0, 159.9f); int n = t; t -= n; curve[i] = exp2f(CAL_TONE[n] + t * (CAL_TONE[n + 1] - CAL_TONE[n]) + .3f * (L + 1) - L); gamma[i] = lrintf(255 * powf(i / 1024.f, 2 / 2.2f)); }
+	for (int i = 0; i < 3; i++) { black[i] = e->black10 * 4 + (over ? i == 1 ? (over[1] + over[2]) * 2 : over[i ? 3 : 0] * 4 : 0); g[i] /= 16 * 239; }
+	for (int i = 0; i < 48 * 64; i++) {
+		const int y = (i / 64 * 2 + 1) * e->h / 96, x = (i % 64 * 2 + 1) * e->w / 128; const guint16 *r = raw + (size_t) (y & ~1) * e->w + (x & ~1); const float v[3] = { r[0] * 4, (r[1] + r[e->w]) * 2, r[e->w + 1] * 4 }; float p[3];
+		for (int j = 0; j < 3; j++) p[j] = MIN(MAX(v[j] - black[j], 0) * g[j], 1) * e->lens_table(j)[y * 16 / e->h * 17 + x * 16 / e->w]; light[i] = 0; for (int j = 0; j < 3; j++) light[i] += (.2126f * m[j] + .7152f * m[3 + j] + .0722f * m[6 + j]) * p[j];
 	}
-	Quick *z = g_new(Quick, 1); *z = (Quick) { g_bytes_new_take(o, w * h * 3), w, h, s->orient, c->quick, c->quick_data }; g_idle_add(quick_done, z);
+	qsort(light, 48 * 64, sizeof *light, by_float); const float k = exp2f(s->ev) / MAX(light[48 * 64 * 97 / 100], .02f / s->push);
+	for (int y = 0; y < h; y++) {
+		const guint16 *r0 = raw + (size_t) (y0 + y * st) * e->w + x0, *r1 = r0 + (size_t) in * e->w; const int W = e->w; float fy = (y0 + y * st) * 16.f / e->h; const int ly = fy; fy -= ly;
+		for (int i = 0; i < 3; i++) { const float *t = e->lens_table(i) + ly * 17; for (int x = 0; x < 17; x++) lens[i][x] = (t[x] + fy * (t[x + 17] - t[x])) * k; }
+		for (int x = 0; x < w; x++, r0 += st, r1 += st, q += 3) {
+			float v[3] = { r0[0] + r0[in] + r1[0] + r1[in], (r0[1] + r0[in + 1] + r1[1] + r1[in + 1] + r0[W] + r0[W + in] + r1[W] + r1[W + in]) * .5f, r0[W + 1] + r0[W + in + 1] + r1[W + 1] + r1[W + in + 1] }, p[3], fx = (x0 + x * st) * 16.f / W; const int lx = fx; fx -= lx;
+			for (int i = 0; i < 3; i++) v[i] = MIN(MAX(v[i] - black[i], 0) * g[i], 1) * (lens[i][lx] + fx * (lens[i][lx + 1] - lens[i][lx]));
+			for (int i = 0; i < 3; i++) p[i] = MAX(m[3*i] * v[0] + m[3*i+1] * v[1] + m[3*i+2] * v[2], 0);
+			union { float f; gint32 i; } l = { .2126f * p[0] + .7152f * p[1] + .0722f * p[2] }; const float f = curve[CLAMP((l.i >> 17) - ((127 - 12) << 6), 0, 1024)]; for (int i = 0; i < 3; i++) p[i] *= f;
+			const float top = MAX(p[0], MAX(p[1], p[2])), ov = top - .75f; if (ov > 0) { /* clipped colours go to white, as in the photo */ const float t = .75f + .25f * ov / (ov + .25f), a = ov * ov / (ov * ov + 2.2f); for (int i = 0; i < 3; i++) p[i] = p[i] * t / top * (1 - a) + t * a; }
+			for (int i = 0; i < 3; i++) q[i] = gamma[(int) (sqrtf(MIN(p[i], 1)) * 1024)];
+		}
+	}
+	return o;
+}
+/* The draft: a quarter of the width, more than the screen shows. Below the camera, the viewfinder and the copying in rank, above the
+ * development of other photos, which only takes what nobody wants. */
+#define DRAFT_STEP 4
+typedef struct { Shot *s; float over[4]; gboolean moved; PppDrafted fn; gpointer data; char *path; } Draft;
+static gboolean draft_done(gpointer p) { Draft *d = p; d->fn(d->path, d->data); g_free(d->path); g_free(d); return G_SOURCE_REMOVE; }
+static gpointer draft_run(gpointer p)
+{
+	Draft *d = p; Shot *s = d->s; const gint64 t = g_get_monotonic_time(); setpriority(PRIO_PROCESS, 0, 10); /* on Linux: of this thread */
+	int w, h; unsigned long n; guint8 *rgb = rough(s, s->f[0], d->moved ? d->over : NULL, DRAFT_STEP, &w, &h), *out = pack_jpeg(s, rgb, 3, (size_t) w * 3, w, h, 85, TRUE, &n); g_free(rgb);
+	s->drafted = put_file(s, out, n); free(out); g_message("draft: %dx%d, %.0f ms, %s %.0f ms after the shutter", w, h, (g_get_monotonic_time() - t) / 1e3, s->drafted ? "saved" : "NOT saved", (g_get_monotonic_time() - s->t0) / 1e3);
+	if (s->drafted && d->fn) { d->path = g_strdup(s->path); g_idle_add(draft_done, d); } else g_free(d);
+	part_done(s); return NULL;
+}
+/* the first frame of a shot is there: a small picture for the window at once, the draft on a thread of its own */
+static void first_look(PppCamera *c, Shot *s, const float *over)
+{
+	if (c->quick) { int w, h; guint8 *o = rough(s, s->f[0], over, 16, &w, &h); Quick *z = g_new(Quick, 1); *z = (Quick) { g_bytes_new_take(o, w * h * 3), w, h, s->orient, c->quick, c->quick_data }; g_idle_add(quick_done, z); }
+	Draft *d = g_new0(Draft, 1); *d = (Draft) { .s = s, .moved = over != NULL, .fn = c->drafted, .data = c->drafted_data }; if (over) memcpy(d->over, over, sizeof d->over);
+	g_atomic_int_inc(&s->parts); g_thread_unref(g_thread_new("draft", draft_run, d));
 }
 void ppp_camera_set_quick(PppCamera *c, PppQuick fn, gpointer data) { c->quick = fn; c->quick_data = data; }
+void ppp_camera_set_drafted(PppCamera *c, PppDrafted fn, gpointer data) { c->drafted = fn; c->drafted_data = data; }
 
 typedef struct { PppCamera *c; Shot *s; int id[HOLD]; } Copy;
 static gpointer run(gpointer p)
@@ -577,13 +631,13 @@ static gpointer run(gpointer p)
 		if (w && w->n == w->target) { /* the shot is taken, now frames without light at the same gain */
 			if (w->nbk < w->nblack) black_frame(w, q->map, c->stride, q->gain); else w->nbk++;
 			if (c->m->front && q->gain >= PATTERN_GAIN) pattern_add(w, q->map, c->stride);
-			if (w->deep) nudge(c); if (w->nbk == w->nblack + w->learn) { g_mutex_lock(&c->lock); c->want = w->next; ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); submit(w); }
+			if (w->deep) nudge(c); if (w->nbk == w->nblack + w->learn) { g_mutex_lock(&c->lock); c->want = w->next; ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); part_done(w); }
 			w = NULL;
 		}
 		if (w) { /* tripod: copy while the next frame is being exposed */
-			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { w->f[w->n] = w->deep ? take10(c->m, q->map, c->stride) : pack10(c->m, q->map, c->stride, q->gain, NULL); if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } if (!w->n && !w->dark) { float over[4]; c->m->eng->black_sites(q->gain, over); quick(c, w, w->f[0], c->white / w->push, w->deep ? over : NULL); } w->n++; w->us = q->us; w->gain = q->gain; if (w->deep) nudge(c);
+			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { w->f[w->n] = w->deep ? take10(c->m, q->map, c->stride) : pack10(c->m, q->map, c->stride, q->gain, NULL); if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } w->us = q->us; w->gain = q->gain; if (!w->n && !w->dark) { float over[4]; c->m->eng->black_sites(q->gain, over); first_look(c, w, w->deep ? over : NULL); } w->n++; if (w->deep) nudge(c);
 			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
-			if (w->n == w->target) { const gboolean more = w->fixed && (!w->dark || w->learn); g_mutex_lock(&c->lock); if (w->shorts) { brief(c, w, w->us, w->gain); g_mutex_unlock(&c->lock); goto show; } if (more) { ppp_expose(c, 0, w->dark ? DEEP_GAIN : w->gain); c->wskip = 2; /* the first may still have the light of the shot */ } else { c->want = w->next; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); } g_mutex_unlock(&c->lock); if (!more) submit(w); }
+			if (w->n == w->target) { const gboolean more = w->fixed && (!w->dark || w->learn); g_mutex_lock(&c->lock); if (w->shorts) { brief(c, w, w->us, w->gain); g_mutex_unlock(&c->lock); goto show; } if (more) { ppp_expose(c, 0, w->dark ? DEEP_GAIN : w->gain); c->wskip = 2; /* the first may still have the light of the shot */ } else { c->want = w->next; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); } g_mutex_unlock(&c->lock); if (!more) part_done(w); }
 		}
 	show:
 		/* To the screen before focusing, which takes up to 20 ms: the picture used to wait for it, now less, now more. Metering
@@ -602,7 +656,7 @@ static gpointer run(gpointer p)
 static gpointer copy_run(gpointer p)
 {
 	Copy *k = p; PppCamera *c = k->c; Shot *s = k->s;
-	for (int i = 0; i < s->n; i++) { s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride, s->gain, NULL); if (!i) quick(c, s, s->f[0], c->white, NULL); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
+	for (int i = 0; i < s->n; i++) { s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride, s->gain, NULL); if (!i) first_look(c, s, NULL); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
 	part_done(s); g_free(k); return NULL;
 }
 /* Astro: frames of up to 0.7 s for a minute, added up on a thread of their own as they come (astro.c). The lens stays where
@@ -622,7 +676,7 @@ static gpointer astro_run(gpointer p)
 }
 void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, gboolean raw, PppDone done, gpointer data)
 {
-	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); s->nblack = NBLACK; s->push = 1; s->parts = 1; g_atomic_int_inc(&pending);
+	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); s->when = g_get_real_time() / G_USEC_PER_SEC; s->nblack = NBLACK; s->push = 1; s->parts = 1; g_atomic_int_inc(&pending);
 	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom; if (!c->m->front && mode != PPP_MODE_ASTRO && (c->burnt > .0004f || g_getenv("PPP_BRACKET"))) s->shorts = SHORTS;
 	if (mode == PPP_MODE_PHOTO && c->want && !c->want->fixed && !c->failure) { /* a second tap while the first burst is still coming in: next in line */
 		s->mb = ((s->zoom >= 1.95 ? HOLD : BURST) + s->shorts) * ((c->m->eng->w * c->m->eng->h) >> 19); s->target = s->zoom >= 1.95 ? HOLD : BURST; Shot *l = c->want; int k = 0; while (l->next) { l = l->next; k++; }
@@ -671,7 +725,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 
 static void learn(PppCamera *c, gboolean defects, PppDone done, gpointer data)
 {
-	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(""); s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); g_atomic_int_inc(&pending); g_mutex_lock(&c->lock);
+	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(""); s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); s->parts = 1; g_atomic_int_inc(&pending); g_mutex_lock(&c->lock);
 	if (c->video || c->failure || c->want || c->nfrozen) { s->error = g_strdup("Камера занята"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
 	s->dark = s->fixed = TRUE; s->target = defects ? 24 : 0; if (c->m->front) s->learn = 240 - NBLACK; s->nblack = NBLACK; c->saved_us = c->tus; c->saved_gain = c->tgain; ppp_expose(c, defects ? 100000 : 0, defects ? 1 : DEEP_GAIN); c->want = s; c->wskip = 2; g_mutex_unlock(&c->lock);
 }
@@ -837,8 +891,7 @@ void ppp_camera_free(PppCamera *c)
 	if (c->want && c->want->astro) { c->want->quick = NULL; g_async_queue_push(c->want->q, c->want); c->want = NULL; } /* its frames live in the sums, not in f[]: finish with what there is */
 	for (Shot *w = c->want, *next; w; w = next) { next = w->next;
 		if (w->brief && !w->fixed) { /* the burst itself is complete */ while (w->nshort) g_free(w->f[w->n + --w->nshort]); part_done(w); continue; }
-		for (int i = 0; i < w->nshort; i++) g_free(w->f[w->n + i]);
-		w->nshort = 0; for (int i = 0; i < w->n; i++) g_free(w->f[i]); w->n = 0; g_free(w->seen); w->seen = NULL; g_free(w->pat); w->pat = NULL; w->error = g_strdup("Съёмка прервана"); g_idle_add(finished, w); }
+		w->error = g_strdup("Съёмка прервана"); part_done(w); }
 	if (c->lfd >= 0) last_focus = c->fpos; ppp_video_free(c);
 	int t = CAPTURE; if (c->vfd >= 0) ioctl(c->vfd, VIDIOC_STREAMOFF, &t);
 	for (int i = 0; i < NBUF; i++) { if (c->b[i].map) munmap(c->b[i].map, c->b[i].len); if (c->b[i].fd >= 0) close(c->b[i].fd); }
