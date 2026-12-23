@@ -131,14 +131,14 @@ static const float CROP[3] = { 1, .90f, .80f };                /* part of the ca
 /* the sensor's noise at film brightness i, of 255 */
 static float rough(const PppCamera *c, float gain, int i)
 {
-	const float *l = c->v->linf; i = CLAMP(i, 20, 230); return 8 / MAX(l[i + 4] - l[i - 4], 1e-5f) * sqrtf(c->m->eng->noise * (c->plain ? 2 : 1) * gain * l[i] * 239 + NOISE_FLOOR(c, gain)) / 239;
+	const float *l = c->v->linf; i = CLAMP(i, 20, 212); /* the tone curve ends at 220, beyond it any difference would pass for noise */ return 8 / MAX(l[i + 4] - l[i - 4], 1e-5f) * sqrtf(c->m->eng->noise * (c->plain ? 2 : 1) * gain * l[i] * 239 + NOISE_FLOOR(c, gain)) / 239;
 }
 /* How much of that is left in averages of 4x4 pixels depends on the ISP, the scaler and the sensor's own filter: it is measured.
  * The middle one of many differences between two frames, so people walking by do not count. 2.1: to the scale the film filter wants */
 static void leftover(PppCamera *c, const guint8 *p, const guint8 *q, int w, int h, const float d[3])
 {
 	Video *v = c->v; int hist[256] = { 0 }, n = 0, a = 0, k = 0; const int dx = lrintf(d[0] / 4), dy = lrintf(d[1] / 4); float inv[256]; for (int i = 0; i < 256; i++) inv[i] = 100 / rough(c, c->gain, i);
-	for (int y = MAX(4, 4 - dy); y < MIN(h, h - dy) - 4; y += 8) for (int x = MAX(4, 4 - dx); x < MIN(w, w - dx) - 4; x += 8) { int o = p[y * w + x], e = ABS(q[(y + dy) * w + x + dx] - o); if (o < 20 || o > 230) continue; int b = e * inv[o]; hist[MIN(b, 255)]++; n++; }
+	for (int y = MAX(4, 4 - dy); y < MIN(h, h - dy) - 4; y += 8) for (int x = MAX(4, 4 - dx); x < MIN(w, w - dx) - 4; x += 8) { int o = p[y * w + x], e = ABS(q[(y + dy) * w + x + dx] - o); if (o < 20 || o > 212) continue; int b = e * inv[o]; hist[MIN(b, 255)]++; n++; }
 	if (n < 200) return; while (k < 255 && (a += hist[k]) < n / 2) k++;
 	float now = CLAMP((k + .5f) / 100 * 1.4826f * 2.1f, .1f, 3.f); v->left_over += (v->left_over ? .1f : 1) * (now - v->left_over);
 }
