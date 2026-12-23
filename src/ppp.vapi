@@ -8,6 +8,8 @@ namespace Ppp {
 	public delegate void Done (string path, string? error, double seconds, int used);
 	[CCode (cname = "PppQuick", has_target = true, instance_pos = -1)]
 	public delegate void Quick (GLib.Bytes rgb, int w, int h, int orientation);
+	[CCode (cname = "PppDrafted", has_target = true, instance_pos = -1)]
+	public delegate void Drafted (string path);
 	[CCode (cname = "ppp_get_pending")]
 	public int pending ();
 	[Compact]
@@ -31,6 +33,7 @@ namespace Ppp {
 		public Focus get_focus ();
 		public string describe ();
 		public void set_quick ([CCode (delegate_target_pos = 1.1)] Quick fn);
+		public void set_drafted ([CCode (delegate_target_pos = 1.1)] Drafted fn);
 		public void calibrate ([CCode (scope = "async")] owned Done done);
 		public bool record (string path, int orientation) throws GLib.Error;
 		public void stop_recording ([CCode (scope = "async")] owned Done done);

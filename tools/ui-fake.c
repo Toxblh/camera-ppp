@@ -9,6 +9,7 @@ static gboolean finish(gpointer p) { PppCamera *c = p; if (c->done) c->done(c->p
 PppCamera *ppp_camera_new(gboolean front, gboolean video, GError **error) { (void) error; PppCamera *c = g_new0(PppCamera, 1); c->front = front; c->video = video; c->zoom = 1; c->x = c->y = .5; c->born = g_get_monotonic_time(); c->rec = -1; return c; }
 void ppp_camera_free(PppCamera *c) { g_free(c->path); g_free(c); }
 void ppp_camera_set_quick(PppCamera *c, PppQuick fn, gpointer data) { c->quick = fn; c->quick_data = data; }
+void ppp_camera_set_drafted(PppCamera *c, PppDrafted fn, gpointer data) { (void) c; (void) fn; (void) data; }
 guint ppp_camera_get_sequence(PppCamera *c) { return (g_get_monotonic_time() - c->born) / 33333; }
 char *ppp_camera_get_failure(PppCamera *c) { (void) c; return NULL; }
 static void box(int w, int h, double z, double x, double y, double s, float r, float g, float b)

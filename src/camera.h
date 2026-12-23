@@ -9,9 +9,15 @@ typedef void (*PppDone)(const char *path, const char *error, double seconds, int
 
 /* small RGB picture right after the shutter, long before the photo is ready */
 typedef void (*PppQuick)(GBytes *rgb, int w, int h, int orientation, gpointer data);
+/* A little later a draft of the photo lies at its final path, for the gallery; the finished photo replaces it. Until then this stands
+ * in its EXIF ImageDescription. If the finished one fails the draft stays, without the mark; deleted by the user, nothing comes after it. */
+#define PPP_DRAFT "Camera-PPP: draft"
+/* called once the frames are all taken too: whoever opens the draft hides the camera, and that breaks a burst off */
+typedef void (*PppDrafted)(const char *path, gpointer data);
 
 PppCamera *ppp_camera_new(gboolean front, gboolean video, GError **error);
 void ppp_camera_set_quick(PppCamera *c, PppQuick fn, gpointer data);
+void ppp_camera_set_drafted(PppCamera *c, PppDrafted fn, gpointer data);
 void ppp_camera_free(PppCamera *c);
 guint ppp_camera_get_sequence(PppCamera *c);          /* grows with every frame */
 char *ppp_camera_get_failure(PppCamera *c);           /* NULL while the stream is healthy */
