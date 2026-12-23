@@ -74,8 +74,8 @@ Set `PPP_HOST=user@phone` first.
 - Burst merge on the GPU (`tools/gpu-bench.c`): 5.6 s against 2.1 s on the CPU. Not worth moving.
 - Stabilisation on synthetic hand shake (`tools/test-steady.py`): shake 2.46 -> 0.71 / 0.65 px
   (standard / strong), rolling shutter wobble 2.24 -> 0.84 / 0.77 px.
-  With the gyroscope, another photo: shake 2.49 -> 0.62 / 0.57 px (0.76 / 0.75 without it; the pan alone leaves 0.61 / 0.57),
-  wobble 2.22 -> 0.45 / 0.30 px (0.64 / 0.55 without it).
+  With the gyroscope, another photo: shake 2.49 -> 0.63 / 0.58 px (0.76 / 0.75 without it; the pan alone leaves 0.63 / 0.59),
+  wobble 2.22 -> 0.49 / 0.31 px (0.66 / 0.56 without it). A selfie waved in the hand, standard: median 0.96 -> 0.63 px.
 - Dark calibration of the rear sensor: 12278 defects, 4138 of the 4159 found earlier in the lab.
 
 ## Not verified or missing
