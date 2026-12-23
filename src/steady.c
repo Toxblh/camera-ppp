@@ -42,12 +42,15 @@ out:;
 }
 /* What the gyroscope does not see, the phone's own shift and the gyroscope's drift: the picture's path less the turning, without
  * the picture's errors from frame to frame: averaged over sg frames, roll over 3, no shift of the phone looks like that. The window is
- * narrower at the ends of what is known. */
-void steady_rest(const float (*path)[3], const float (*turn)[3], int hist, unsigned n, unsigned first, unsigned last, float sg, float r[3])
+ * narrower at the ends of what is known. A line over the time, when (ns): the drift goes on while a frame is dropped. */
+void steady_rest(const float (*path)[3], const float (*turn)[3], const long long *when, int hist, unsigned n, unsigned first, unsigned last, float sg, float r[3])
 {
-	const int e = MIN(MIN(n - first, last - n), 8); float s[3] = { 0 }, sw[3] = { 0 };
-	for (int j = -e; j <= e; j++) for (int a = 0; a < 3; a++) { const int i = (n + j) % hist; const float g = a < 2 ? sg : 3, w = expf(-j * j / (2 * g * g)); s[a] += w * (path[i][a] - turn[i][a]); sw[a] += w; }
-	for (int a = 0; a < 3; a++) r[a] = s[a] / sw[a];
+	const int e = MIN(MIN(n - first, last - n), 8), o = n % hist;
+	for (int a = 0; a < 3; a++) {
+		const float g = a < 2 ? sg : 3, d0 = path[o][a] - turn[o][a]; float s = 0, st = 0, stt = 0, sd = 0, std = 0;
+		for (int j = -e; j <= e; j++) { const int i = (n + j) % hist; const float w = expf(-j * j / (2 * g * g)), t = (when[i] - when[o]) * 3e-8f, d = path[i][a] - turn[i][a] - d0; s += w; st += w * t; stt += w * t * t; sd += w * d; std += w * t * d; }
+		const float det = s * stt - st * st; r[a] = d0 + (det > 1e-3f ? sd * stt - st * std : sd) / (det > 1e-3f ? det : s);
+	}
 }
 /* The film's position for frame n from the path around it, up to frame `last`; to be asked for frame after frame. A hand that only
  * trembles or sways a little leaves the film where it is, as on a tripod: the averaged path moves in a play of some pixels and

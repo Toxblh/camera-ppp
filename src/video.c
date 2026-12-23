@@ -37,7 +37,7 @@ struct Video {
 	float path[HIST][3], soft[3]; gint64 stamp[HIST]; guint n; float rho; int level; float left_over; /* of the noise, for the film filter */
 	/* the gyroscope, while filming: how the phone had turned at the middle of a frame (when), averaged over its rows as the picture's
 	 * measure is, for the frames gy0..gy1; the rest is what the picture saw besides; cam: path with both */
-	Gyro *gyro; gint64 boot, when[HIST]; float turn[HIST][3], rest[HIST][3], cam[HIST][3], drift[3], trust, was[2][2], kk[2], bb[2], ee[2]; guint gy0, gy1, guided; int agreed; float hold[4]; gboolean steered; float blocks;
+	Gyro *gyro; gint64 boot; long long when[HIST]; float turn[HIST][3], rest[HIST][3], cam[HIST][3], drift[3], trust, was[2][2], kk[2], bb[2], ee[2]; guint gy0, gy1, guided; int agreed; float hold[4]; gboolean steered; float blocks;
 	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; struct Encoder *enc; GThread *filmer, *film_thread;
 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
 	guint8 lin[256]; float linf[256];
@@ -174,9 +174,9 @@ static gboolean turned(const PppCamera *c, gint64 t, float r[3])
 /* Does the gyroscope speak of the same movement as the picture? Compared is how the speed changes from frame to frame, so its drift
  * and the phone's shift do not matter: b by the gyroscope, a by the picture, a = b if all is right. Next to nothing or the opposite over a
  * second, more than the picture's errors explain, and in a hand, not on a table: other signs or other time than on our phone, it is left alone for this film. */
-static void agree(Video *v, const float d[3], const float g[3])
+static void agree(Video *v, const float d[3], const float g[3], float t)
 {
-	for (int i = 0; i < 2; i++) { const float a = d[i] - v->was[0][i], b = g[i] - v->was[1][i]; v->was[0][i] = d[i]; v->was[1][i] = g[i]; if (!v->agreed) continue; v->kk[i] += (a * b - v->kk[i]) / 30; v->bb[i] += (b * b - v->bb[i]) / 30; v->ee[i] += ((a - b) * (a - b) - v->ee[i]) / 30; }
+	for (int i = 0; i < 2; i++) { const float a = d[i] / t - v->was[0][i], b = g[i] / t - v->was[1][i]; v->was[0][i] = d[i] / t; v->was[1][i] = g[i] / t; if (!v->agreed) continue; v->kk[i] += (a * b - v->kk[i]) / 30; v->bb[i] += (b * b - v->bb[i]) / 30; v->ee[i] += ((a - b) * (a - b) - v->ee[i]) / 30; }
 	if (++v->agreed > 15 && v->trust == 1) for (int i = 0; i < 2; i++) { const float o = v->bb[i] - v->kk[i]; if (v->bb[i] > .1f && v->kk[i] < .25f * v->bb[i] && o * o * 60 > 16 * v->ee[i] * v->bb[i]) { v->trust = .9f; g_message("gyroscope: not what the picture shows (%c: %.2f of %.2f), not used", 'x' + i, v->kk[i], v->bb[i]); break; } }
 }
 /* shift and roll of the picture since the last frame */
@@ -188,7 +188,7 @@ static void steady(PppCamera *c, const guint8 *y, int stride)
 	guint n = ++v->n; float d[3] = { 0 }, up = 0, g0[3], g[3]; v->when[n % HIST] = c->last * 1000 + v->boot - (gint64) ((c->line_us * c->h + c->us) / 2 - GYRO_LATE) * 1000;
 	const gboolean known = v->pvalid && turned(c, v->when[(n - 1) % HIST], g0) && turned(c, v->when[n % HIST], g); if (known) for (int a = 0; a < 3; a++) { g[a] -= g0[a]; if (!v->steered) v->drift[a] = v->vel[a] - g[a]; v->vel[a] = g[a] + v->drift[a]; } v->steered |= known;
 	if (v->pvalid) {
-		const int seen = steady_motion(p4, p8, q4, q8, W4, H4, v->vel, known, d); v->blocks += .1f * (seen - v->blocks); if (known && seen) agree(v, d, g);
+		const int seen = steady_motion(p4, p8, q4, q8, W4, H4, v->vel, known, d); v->blocks += .1f * (seen - v->blocks); if (known && seen) agree(v, d, g, MAX((v->when[n % HIST] - v->when[(n - 1) % HIST]) / 33.3e6f, .3f)); /* a dropped frame doubles the drift */
 		if (known && seen) for (int a = 0; a < 3; a++) v->drift[a] += .3f * (d[a] - v->vel[a]);
 		/* nothing to see: the gyroscope's drift, up to 5 px a frame, must not pass for a movement, so of it only what is quicker than a second */
 		if (known && !seen) for (int a = 0; a < 3; a++) v->drift[a] -= .05f * (g[a] + v->drift[a]);
@@ -223,7 +223,7 @@ static void fuse(PppCamera *c, guint first)
 	const float slow = CLAMP(40 / (v->blocks + 1), 1, 3);
 	for (guint m = first; m <= v->n; m++) {
 		const float *p = v->path[m % HIST], *t = v->turn[m % HIST]; float *r = v->rest[m % HIST], *o = v->cam[m % HIST]; memcpy(o, p, sizeof v->cam[0]); if (v->trust <= 0 || m < v->gy0 || m > v->gy1) continue;
-		steady_rest((const float (*)[3]) v->path, (const float (*)[3]) v->turn, HIST, m, MAX(first, v->gy0), v->gy1, slow, r); for (int a = 0; a < 3; a++) o[a] += v->trust * (t[a] + r[a] - p[a]);
+		steady_rest((const float (*)[3]) v->path, (const float (*)[3]) v->turn, v->when, HIST, m, MAX(first, v->gy0), v->gy1, slow, r); for (int a = 0; a < 3; a++) o[a] += v->trust * (t[a] + r[a] - p[a]);
 	}
 }
 /* the same as warp for a frame that the gyroscope has seen: the true pose of every row */
@@ -232,7 +232,8 @@ static void rows(PppCamera *c, guint n, const float S[3], Warp *w)
 	Video *v = c->v; if (!v->level || v->trust <= 0 || n <= v->gy0 || n >= v->gy1) return; float g[ROWS][3]; const gint64 read = c->line_us * c->h * 1000;
 	for (int i = 0; i < ROWS; i++) if (!turned(c, v->when[n % HIST] + (i - ROWS / 2) * read / (ROWS - 1), g[i])) return; v->guided++;
 	const float *p = v->rest[(n - 1) % HIST], *q = v->rest[n % HIST], *r = v->rest[(n + 1) % HIST];
-	for (int i = 0; i < ROWS; i++) { const float t = ((float) i / (ROWS - 1) - .5f) * v->rho; for (int a = 0; a < 3; a++) w->p[i][a] += v->trust * (g[i][a] + q[a] + (t < 0 ? q[a] - p[a] : r[a] - q[a]) * t - S[a] - w->p[i][a]); }
+	const float up = (float) read / (v->when[n % HIST] - v->when[(n - 1) % HIST]), down = (float) read / (v->when[(n + 1) % HIST] - v->when[n % HIST]);
+	for (int i = 0; i < ROWS; i++) { const float t = (float) i / (ROWS - 1) - .5f; for (int a = 0; a < 3; a++) w->p[i][a] += v->trust * (g[i][a] + q[a] + (t < 0 ? (q[a] - p[a]) * up : (r[a] - q[a]) * down) * t - S[a] - w->p[i][a]); }
 }
 static void smooth(PppCamera *c, guint n, guint first, guint last, float S[3]) { float lim[3]; room(c, lim); steady_smooth((const float (*)[3]) c->v->cam, HIST, n, first, last, AHEAD, c->v->level == 2 ? 11 : 6, lim, c->v->hold, S); }
 /* the viewfinder cannot wait for the future */
