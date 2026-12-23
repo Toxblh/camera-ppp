@@ -174,11 +174,11 @@ static gboolean turned(const PppCamera *c, gint64 t, float r[3])
 }
 /* Does the gyroscope speak of the same movement as the picture? Compared is how the speed changes from frame to frame, so its drift
  * and the phone's shift do not matter: b by the gyroscope, a by the picture, a = b if all is right. Next to nothing or the opposite over a
- * second, and more than the picture's errors explain: other signs or other time than on our phone, it is left alone for this film. */
+ * second, more than the picture's errors explain, and in a hand, not on a table: other signs or other time than on our phone, it is left alone for this film. */
 static void agree(Video *v, const float d[3], const float g[3])
 {
 	for (int i = 0; i < 2; i++) { const float a = d[i] - v->was[0][i], b = g[i] - v->was[1][i]; v->was[0][i] = d[i]; v->was[1][i] = g[i]; if (!v->agreed) continue; v->kk[i] += (a * b - v->kk[i]) / 30; v->bb[i] += (b * b - v->bb[i]) / 30; v->ee[i] += ((a - b) * (a - b) - v->ee[i]) / 30; }
-	if (++v->agreed > 15 && v->trust == 1) for (int i = 0; i < 2; i++) { const float o = v->bb[i] - v->kk[i]; if (v->kk[i] < .25f * v->bb[i] && o * o * 60 > 16 * v->ee[i] * v->bb[i]) { v->trust = .9f; g_message("gyroscope: not what the picture shows (%c: %.2f of %.2f), not used", 'x' + i, v->kk[i], v->bb[i]); break; } }
+	if (++v->agreed > 15 && v->trust == 1) for (int i = 0; i < 2; i++) { const float o = v->bb[i] - v->kk[i]; if (v->bb[i] > .1f && v->kk[i] < .25f * v->bb[i] && o * o * 60 > 16 * v->ee[i] * v->bb[i]) { v->trust = .9f; g_message("gyroscope: not what the picture shows (%c: %.2f of %.2f), not used", 'x' + i, v->kk[i], v->bb[i]); break; } }
 }
 /* shift and roll of the picture since the last frame */
 static void steady(PppCamera *c, const guint8 *y, int stride)
