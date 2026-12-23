@@ -190,8 +190,9 @@ static void steady(PppCamera *c, const guint8 *y, int stride)
 	const gboolean known = v->pvalid && turned(c, v->when[(n - 1) % HIST], g0) && turned(c, v->when[n % HIST], g); if (known) for (int a = 0; a < 3; a++) { g[a] -= g0[a]; v->vel[a] = g[a] + v->drift[a]; }
 	if (v->pvalid) {
 		const int seen = steady_motion(p4, p8, q4, q8, W4, H4, v->vel, known, d); if (known && seen) agree(v, d, g);
-		/* the phone's shift does not jump, people in front of it do: such a movement is believed only when it stays */
-		if (known && seen) { if (hypotf(d[0] - v->vel[0], d[1] - v->vel[1]) > 8 + .25f * hypotf(g[0], g[1]) + v->away) { v->away++; memcpy(d, v->vel, sizeof d); } else { for (int a = 0; a < 3; a++) v->drift[a] += (v->away ? 1 : .3f) * (d[a] - v->vel[a]); v->away = 0; } }
+		/* the picture jumps in a phone that hardly turns: somebody walks by, close. Believed only when it stays. A phone that is carried
+		 * about turns too, there the picture is right */
+		if (known && seen) { if (hypotf(d[0] - v->vel[0], d[1] - v->vel[1]) > 8 + v->away && hypotf(g[0], g[1]) < 8) { v->away++; memcpy(d, v->vel, sizeof d); } else { for (int a = 0; a < 3; a++) v->drift[a] += (v->away ? 1 : .3f) * (d[a] - v->vel[a]); v->away = 0; } }
 		leftover(c, p4, q4, W4, H4, d); up = brighter(v, p4, q4, W4, H4, d);
 	}
 	v->bright[n % HIST] = v->bright[(n - 1) % HIST] + up; if (g_getenv("PPP_LEVELS")) g_message("level %u: %+.4f, exposure %.0f x%.2f, set %.0f x%.2f, settle %d", n, up, c->us, c->gain, c->tus, c->tgain, c->settle); if (g_getenv("PPP_MOTION")) printf("f %" G_GINT64_FORMAT " %.0f %.3f %.3f %.6f\n", c->last, c->us, d[0], d[1], d[2]);
