@@ -51,7 +51,7 @@ void steady_rest(const float (*path)[3], const float (*turn)[3], int hist, unsig
 }
 /* The film's position for frame n from the path around it, up to frame `last`; to be asked for frame after frame. A hand that only
  * trembles or sways a little leaves the film where it is, as on a tripod: the averaged path moves in a play of some pixels and
- * takes the film along when it leaves that. hold: where that was 6 frames ago, and whether there is such; zero before the first */
+ * takes the film along when it leaves that. The more of the border a strong shake needs, the less play. hold: where that was 6 frames ago, and whether there is such; zero before the first */
 void steady_smooth(const float (*path)[3], int hist, unsigned n, unsigned first, unsigned last, int ahead, float sg, const float lim[3], float hold[4], float S[3])
 {
 	enum { L = 6 }; float at[3], sum[3] = { 0 }, sw = 0;
@@ -59,7 +59,7 @@ void steady_smooth(const float (*path)[3], int hist, unsigned n, unsigned first,
 		const unsigned m = CLAMP((long long) n + i, first, last); double s[3] = { 0 }, w = 0; for (int j = -2 * ahead; j <= ahead; j++) { long long t = (long long) m + j; if (t < first || t > last) continue; const double e = exp(-j * j / (2. * sg * sg)); for (int a = 0; a < 3; a++) s[a] += e * path[t % hist][a]; w += e; }
 		const float soft = expf(-i * i / 18.f); sw += soft;
 		for (int a = 0; a < 3; a++) {
-			const float p = path[m % hist][a], q = CLAMP((float) (s[a] / w), p - lim[a], p + lim[a]), play = MIN(.35f * lim[a], 24);
+			const float p = path[m % hist][a], q = CLAMP((float) (s[a] / w), p - lim[a], p + lim[a]), play = MIN(.35f * lim[a], 24) * (1 - MIN(fabsf(p - q) / lim[a], 1));
 			at[a] = i > -L ? at[a] : hold[3] ? hold[a] : q; at[a] = CLAMP(at[a], q - play, q + play); at[a] = CLAMP(at[a], p - lim[a], p + lim[a]); sum[a] += soft * at[a]; if (i == -L) hold[a] = at[a];
 		}
 	}
