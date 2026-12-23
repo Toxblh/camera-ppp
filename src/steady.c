@@ -14,7 +14,7 @@ typedef int gboolean;
 
 static int block(const guint8 *a, const guint8 *b, int stride, int n) { int s = 0; for (int y = 0; y < n; y++, a += stride, b += stride) for (int x = 0; x < n; x++) s += ABS(a[x] - b[x]); return s; }
 static float top3(int l, int m, int r) { int d = l - 2 * m + r; return d > 0 ? CLAMP(.5f * (l - r) / d, -.5f, .5f) : 0; }
-void steady_motion(const guint8 *p4, const guint8 *p8, const guint8 *q4, const guint8 *q8, int W4, int H4, const float vel[3], float d[3])
+int steady_motion(const guint8 *p4, const guint8 *p8, const guint8 *q4, const guint8 *q8, int W4, int H4, const float vel[3], int known, float d[3])
 {
 	const int W8 = W4 / 2, H8 = H4 / 2; d[0] = d[1] = d[2] = 0;
 	enum { GX = 9, GY = 6, R = 7, S = 16 }; struct { float x, y, dx, dy, w; } g[GX * GY]; int k = 0; const int pu = lrintf(vel[0] / 8), pv = lrintf(vel[1] / 8);
@@ -29,6 +29,7 @@ void steady_motion(const guint8 *p4, const guint8 *p8, const guint8 *q4, const g
 	if (k >= 6) { /* most blocks agree on the camera; people walking by do not count */
 		float mx[GX * GY], my[GX * GY]; for (int i = 0; i < k; i++) { mx[i] = g[i].dx; my[i] = g[i].dy; } for (int i = 1; i < k; i++) for (int j = i; j && mx[j] < mx[j-1]; j--) { float t = mx[j]; mx[j] = mx[j-1]; mx[j-1] = t; } for (int i = 1; i < k; i++) for (int j = i; j && my[j] < my[j-1]; j--) { float t = my[j]; my[j] = my[j-1]; my[j-1] = t; }
 		d[0] = mx[k / 2]; d[1] = my[k / 2];
+		if (known) { int near = 0; for (int i = 0; i < k; i++) near += hypotf(g[i].dx - vel[0] + vel[2] * g[i].y, g[i].dy - vel[1] - vel[2] * g[i].x) < 4; if (near >= 5 && near * 6 > k) for (int a = 0; a < 3; a++) d[a] = vel[a]; } /* somebody large walks by: the room is where the gyroscope says */
 		for (int it = 0; it < 6; it++) {
 			double A[3][4] = { { 0 } }; for (int i = 0; i < k; i++) { float ex = g[i].dx - (d[0] - d[2] * g[i].y), ey = g[i].dy - (d[1] + d[2] * g[i].x), w = 1 / (1 + (ex * ex + ey * ey) / 9); double X[3] = { 1, 0, -g[i].y }, Y[3] = { 0, 1, g[i].x }; for (int a = 0; a < 3; a++) { for (int b = 0; b < 3; b++) A[a][b] += w * (X[a] * X[b] + Y[a] * Y[b]); A[a][3] += w * (X[a] * g[i].dx + Y[a] * g[i].dy); } }
 			A[2][2] += 4e5; /* roll only with good evidence */
@@ -36,14 +37,31 @@ void steady_motion(const guint8 *p4, const guint8 *p8, const guint8 *q4, const g
 			for (int a = 0; a < 3; a++) d[a] = A[a][3];
 		}
 out:;
-	} else for (int a = 0; a < 3; a++) d[a] = vel[a] * .7f; /* nothing to hold on to: coast */
+	} else for (int a = 0; a < 3; a++) d[a] = vel[a] * (known ? 1 : .7f); /* nothing to hold on to: coast */
+	return k >= 6 ? k : 0;
+}
+/* What the gyroscope does not see, the phone's own shift and the gyroscope's drift: the picture's path less the turning, without
+ * the picture's errors from frame to frame. The window is narrower at the ends of what is known. */
+void steady_rest(const float (*path)[3], const float (*turn)[3], int hist, unsigned n, unsigned first, unsigned last, float sg, float r[3])
+{
+	int k = MIN(n - first, last - n); k = MIN(k, (int) ceilf(2.5f * sg)); float s[3] = { 0 }, sw = 0;
+	for (int j = -k; j <= k; j++) { const int i = (n + j) % hist; const float w = expf(-j * j / (2 * sg * sg)); for (int a = 0; a < 3; a++) s[a] += w * (path[i][a] - turn[i][a]); sw += w; }
+	for (int a = 0; a < 3; a++) r[a] = s[a] / sw;
 }
 
-/* film position for frame n from the path around it, up to frame `last` */
-void steady_smooth(const float (*path)[3], int hist, unsigned n, unsigned first, unsigned last, int ahead, float sg, const float lim[3], float S[3])
+/* The film's position for frame n from the path around it, up to frame `last`; to be asked for frame after frame. A hand that only
+ * trembles or sways a little leaves the film where it is, as on a tripod: the averaged path moves in a play of some pixels and
+ * takes the film along when it leaves that. hold: where that was 6 frames ago, and whether there is such; zero before the first */
+void steady_smooth(const float (*path)[3], int hist, unsigned n, unsigned first, unsigned last, int ahead, float sg, const float lim[3], float hold[4], float S[3])
 {
-	float pass[9][3];
-	/* average, keep within the border, then soften the corners that this makes */
-	for (int i = -4; i <= 4; i++) { unsigned m = CLAMP((long long) n + i, first, last); double s[3] = { 0 }, sw = 0; for (int j = -2 * ahead; j <= ahead; j++) { long long t = (long long) m + j; if (t < first || t > last) continue; double w = exp(-j * j / (2. * sg * sg)); for (int a = 0; a < 3; a++) s[a] += w * path[t % hist][a]; sw += w; } for (int a = 0; a < 3; a++) { float p = path[m % hist][a]; pass[i + 4][a] = CLAMP((float) (s[a] / sw), p - lim[a], p + lim[a]); } }
-	for (int a = 0; a < 3; a++) { float s = 0, sw = 0; for (int i = 0; i < 9; i++) { float w = expf(-(i - 4) * (i - 4) / 8.f); s += w * pass[i][a]; sw += w; } float p = path[n % hist][a]; S[a] = CLAMP(s / sw, p - lim[a], p + lim[a]); }
+	enum { L = 6 }; float at[3], sum[3] = { 0 }, sw = 0;
+	for (int i = -L; i <= L; i++) {
+		const unsigned m = CLAMP((long long) n + i, first, last); double s[3] = { 0 }, w = 0; for (int j = -2 * ahead; j <= ahead; j++) { long long t = (long long) m + j; if (t < first || t > last) continue; const double e = exp(-j * j / (2. * sg * sg)); for (int a = 0; a < 3; a++) s[a] += e * path[t % hist][a]; w += e; }
+		const float soft = expf(-i * i / 18.f); sw += soft;
+		for (int a = 0; a < 3; a++) {
+			const float p = path[m % hist][a], q = CLAMP((float) (s[a] / w), p - lim[a], p + lim[a]), play = MIN(.35f * lim[a], 24);
+			at[a] = i > -L ? at[a] : hold[3] ? hold[a] : q; at[a] = CLAMP(at[a], q - play, q + play); at[a] = CLAMP(at[a], p - lim[a], p + lim[a]); sum[a] += soft * at[a]; if (i == -L) hold[a] = at[a];
+		}
+	}
+	hold[3] = 1; for (int a = 0; a < 3; a++) { const float p = path[n % hist][a]; S[a] = CLAMP(sum[a] / sw, p - lim[a], p + lim[a]); }
 }
