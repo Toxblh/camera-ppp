@@ -24,8 +24,10 @@ int main(int c, char **v)
 #endif
 	 if (getenv("BLACK10")) s.black10 = atof(getenv("BLACK10")); if (getenv("LAMP")) sscanf(getenv("LAMP"), "%lf:%lf", &s.wb_r, &s.wb_b); /* frames of tools/deep.c */
 	 PppReport r; s.plain = getenv("PLAIN") != 0; ENGINE.plain(s.plain); /* PLAIN=1: front sensor's pixel filter off */
+ if (getenv("SHORTS")) { float l, g; if (sscanf(getenv("SHORTS"), "%d:%f:%f", &s.shorts, &l, &g) == 3) { s.less = l; s.short_gain = g; } } /* SHORTS=COUNT:LESS:GAIN: the last frames had LESS times less light */
  if (getenv("EV")) ENGINE.scene(s.gain, atof(getenv("EV"))); /* EV: time x gain, us */ if (ENGINE.develop(f, n, &s, rgb, &r)) return 1;
 	if (r.specks) printf("%d specks, ", r.specks); printf("used %d/%d ref %d shake %.1f px light %.3f %.3f | align %.0f merge %.0f finish %.0f total %.0f ms\n", r.used, n, r.reference, r.shake, r.wb_r, r.wb_b, r.ms_align, r.ms_merge, r.ms_finish, r.ms_total);
+	if (s.shorts) printf("from the short frames: %.3f %%\n", r.burnt * 100);
 	if (getenv("MAP") && r.gain) { FILE *g = fopen(getenv("MAP"), "wb"); fprintf(g, "P5 %d %d 255\n", r.gain_w, r.gain_h); fwrite(r.gain, r.gain_w, r.gain_h, g); fclose(g); printf("gain map up to %.2f stops\n", r.gain_max); } /* MAP=file.pgm: the HDR gain map */
 	FILE *o = fopen(v[2], "wb"); fprintf(o, "P6 %d %d 255\n", PPP_OUT_W, PPP_OUT_H); fwrite(rgb, 3, (size_t) PPP_OUT_W * PPP_OUT_H, o); fclose(o); return 0;
 }

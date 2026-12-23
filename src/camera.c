@@ -150,6 +150,8 @@ static void meter(PppCamera *c, Buf *b)
 	/* Exposure and gain reach the sensor in different frames, lamps pulse: show every
 	 * frame at a slowly moving common brightness instead of its own. */
 	double sum = 0; int cnt = 0; for (int i = c->m->eng->black + 1; i < 250; i++) { sum += (i - c->m->eng->black) * hist[i]; cnt += hist[i]; } b->mean = cnt ? MAX(sum / cnt, .3) : 1;
+	{ int z = 0; for (int i = 250; i < 256; i++) z += MAX(hist[i], MAX(other[0][i], other[1][i])); if (!c->settle && !c->hold) c->burnt += (c->burnt ? .3f : 1) * (z / (float) MAX(n, 1) - c->burnt); }
+	if (c->hold) { c->hold--; return; }
 	if (c->level <= 0) { c->level = b->mean; c->white = (w - c->m->eng->black) / 239.f; } c->level += (c->settle ? .04f : .12f) * (b->mean - c->level);
 	if (!c->settle) c->white += .12f * ((w - c->m->eng->black) / 239.f * c->level / b->mean - c->white);
 	if (c->settle || (c->want && (c->want->n || c->want->fixed))) return;
@@ -158,7 +160,7 @@ static void meter(PppCamera *c, Buf *b)
 	float f = q >= 250 ? .45f : .66f * 239 / MAX(q - c->m->eng->black, 1.5f);
 	/* HDR+: when lamps or a window would clip, expose for them (up to 1.6 stops darker);
 	 * eight frames together still hold the shadows, tone mapping lifts them */
-	{ int z = 255; a = 0; while (z > q && (a += hist[z] + other[0][z] + other[1][z]) < n * 3 / 1000) z--; float top = z >= 250 ? .8f : .97f * 239 / MAX(z - c->m->eng->black, 1.5f), least = .22f * 239 / MAX(q - c->m->eng->black, 1.5f); f = MIN(f, MAX(top, least)); }
+	{ int z = 255; a = 0; while (z > q && (a += hist[z] + other[0][z] + other[1][z]) < n * 3 / 1000) z--; float top = z >= 250 ? .8f : .97f * 239 / MAX(z - c->m->eng->black, 1.5f), least = (c->m->front ? .22f : .33f) /* the rear camera brings the lights back from short frames */ * 239 / MAX(q - c->m->eng->black, 1.5f); f = MIN(f, MAX(top, least)); }
 	if (c->tapped && rn) { float m = MAX(roi / rn - c->m->eng->black, .5f), g = .36f * 239 / m; f = CLAMP(g, f * .4f, f * 2.5f); }
 	/* the total stays while brightness is right, but its split follows the hand */
 	if (f > .88f && f < 1.14f) f = 1;
@@ -482,17 +484,33 @@ static void work(gpointer p, gpointer data)
 	if (s->raw) { /* the burst itself, for tools/develop and the lab scripts */
 		g_autofree char *dir = g_strconcat(s->path, ".raw", NULL); g_mkdir_with_parents(dir, 0755); g_autofree char *m = g_strdup_printf("%s/00.txt", dir), *t = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\nblack %g\nlight %.4f %.4f\n", s->us, s->gain, s->n, in.black10, s->rg, s->bg); g_file_set_contents(m, t, -1, NULL);
 		for (int i = 0; i < s->n; i++) { g_autofree char *q = g_strdup_printf("%s/00-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[i], e->w * 2, e->h, f); fclose(f); } }
+		for (int i = 0; i < s->nshort; i++) { g_autofree char *q = g_strdup_printf("%s/01-%02d.raw", dir, i); FILE *f = fopen(q, "wb"); if (f) { fwrite(s->f[s->n + i], e->w * 2, e->h, f); fclose(f); } }
+		if (s->nshort) { g_autofree char *q = g_strdup_printf("%s/01.txt", dir), *v = g_strdup_printf("focus 0\nexposure_us %.1f\ngain %.4f\ncount %d\nbits 10\n", s->sus, s->sgain, s->nshort); g_file_set_contents(q, v, -1, NULL); }
 	}
-	if (!rgb || e->develop(s->f, s->n, &in, rgb, &r)) s->error = g_strdup("Не хватило памяти для обработки"); else if (!write_jpeg(s, rgb, &r)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
-	for (int i = 0; i < s->n; i++) g_free(s->f[i]);
+	if (s->nshort) { in.shorts = s->nshort; in.less = s->us * s->gain / (s->sus * s->sgain); in.short_gain = s->sgain; }
+	if (!rgb || e->develop(s->f, s->n + s->nshort, &in, rgb, &r)) s->error = g_strdup("Не хватило памяти для обработки"); else if (!write_jpeg(s, rgb, &r)) s->error = g_strdup_printf("Не удалось сохранить снимок: %s", g_strerror(errno));
+	for (int i = 0; i < s->n + s->nshort; i++) g_free(s->f[i]);
 	free(r.gain); g_free(rgb); s->used = r.used; s->secs = (g_get_monotonic_time() - s->t0) / 1e6;
-	g_message("shot: %d/%d frames, %.0f us x%.1f, shake %.1f px, align %.0f merge %.0f finish %.0f ms, saved after %.1f s", r.used, s->n, s->us, s->gain, r.shake, r.ms_align, r.ms_merge, r.ms_finish, s->secs); g_idle_add(finished, s);
+	g_message("shot: %d/%d frames, %.0f us x%.1f, shake %.1f px, align %.0f merge %.0f finish %.0f ms, saved after %.1f s", r.used, s->n, s->us, s->gain, r.shake, r.ms_align, r.ms_merge, r.ms_finish, s->secs);
+	if (s->nshort) g_message("short frames: %d of %.0f us x%.2f, %.1f times less, %.3f %% of the photo", s->nshort, s->sus, s->sgain, in.less, r.burnt * 100);
+	g_idle_add(finished, s);
 }
 
 /* one photo at a time; the queue outlives the camera, so it can be closed at once */
 static void submit(Shot *s)
 {
 	static GThreadPool *pool; static gsize once; if (g_once_init_enter(&once)) { pool = g_thread_pool_new(work, NULL, 1, TRUE, NULL); g_once_init_leave(&once, 1); } g_thread_pool_push(pool, s, NULL);
+}
+/* the burst and its short frames may come on two threads: whoever is last hands the shot over */
+static void part_done(Shot *s) { if (g_atomic_int_dec_and_test(&s->parts)) submit(s); }
+/* The burst is there; now a few frames of less light for what is burnt out in it. Less gain first, that holds more light a
+ * pixel; then less time, in whole 10 ms steps where lamps could flicker. With the lock held. */
+static void brief(PppCamera *c, Shot *s, float us, float gain)
+{
+	const float least = PPP_LEAST_GAIN(c), all = us * gain / (us * gain < 10000 ? 8 : 12), g = CLAMP(gain / 12, least, 16); float t = all / g;
+	if (t > 10000) t = floorf(t / 10000) * 10000;
+	if (!s->fixed) { c->saved_us = c->tus; c->saved_gain = c->tgain; }
+	s->brief = TRUE; c->hold = 100; ppp_expose(c, t, g); c->wskip = 1;
 }
 /* what the photo will roughly look like, long before it is developed */
 typedef struct { GBytes *rgb; int w, h, orient; PppQuick fn; gpointer data; } Quick;
@@ -537,6 +555,15 @@ static gpointer run(gpointer p)
 			if (w->nbk == NBLACK && (w->n >= w->target || g_get_monotonic_time() - w->t0 > w->limit)) { g_mutex_lock(&c->lock); c->want = NULL; ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); g_async_queue_push(w->q, w); }
 			w = NULL;
 		}
+		if (w && w->brief) {
+			w->f[w->n + w->nshort++] = pack10(c->m, q->map, c->stride, q->gain, NULL); w->sus = q->us; w->sgain = q->gain;
+			if (w->nshort == w->shorts) {
+				const gboolean more = w->fixed; g_mutex_lock(&c->lock); w->brief = FALSE; c->hold = 6;
+				if (more) ppp_expose(c, 0, w->gain); else { c->want = w->next; ppp_expose(c, c->saved_us, c->saved_gain); }
+				g_mutex_unlock(&c->lock); if (!more) part_done(w);
+			}
+			w = NULL;
+		}
 		if (w && w->n == w->target) { /* the shot is taken, now frames without light at the same gain */
 			if (w->nbk < w->nblack) black_frame(w, q->map, c->stride, q->gain); else w->nbk++;
 			if (c->m->front && q->gain >= PATTERN_GAIN) pattern_add(w, q->map, c->stride);
@@ -546,14 +573,15 @@ static gpointer run(gpointer p)
 		if (w) { /* tripod: copy while the next frame is being exposed */
 			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { w->f[w->n] = w->deep ? take10(c->m, q->map, c->stride) : pack10(c->m, q->map, c->stride, q->gain, NULL); if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } if (!w->n && !w->dark) { float over[4]; c->m->eng->black_sites(q->gain, over); quick(c, w, w->f[0], c->white / w->push, w->deep ? over : NULL); } w->n++; w->us = q->us; w->gain = q->gain; if (w->deep) nudge(c);
 			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
-			if (w->n == w->target) { const gboolean more = w->fixed && (!w->dark || w->learn); g_mutex_lock(&c->lock); if (more) { ppp_expose(c, 0, w->dark ? DEEP_GAIN : w->gain); c->wskip = 2; /* the first may still have the light of the shot */ } else { c->want = w->next; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); } g_mutex_unlock(&c->lock); if (!more) submit(w); }
+			if (w->n == w->target) { const gboolean more = w->fixed && (!w->dark || w->learn); g_mutex_lock(&c->lock); if (w->shorts) { brief(c, w, w->us, w->gain); g_mutex_unlock(&c->lock); goto show; } if (more) { ppp_expose(c, 0, w->dark ? DEEP_GAIN : w->gain); c->wskip = 2; /* the first may still have the light of the shot */ } else { c->want = w->next; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); } g_mutex_unlock(&c->lock); if (!more) submit(w); }
 		}
+	show:
 		/* To the screen before focusing, which takes up to 20 ms: the picture used to wait for it, now less, now more. Metering
 		 * comes first, it is quick, and every picture must be shown by its own brightness or lamp flicker shows. */
 		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms);
 		g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, c->px, c->py, c->sx, c->sy }; g_mutex_unlock(&c->vlock); g_atomic_int_set(&c->shown, c->seq);
 		g_mutex_unlock(&c->lock); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q);
-		if (c->seq % (c->seq < 40 ? 8 : 24) == 1 && c->us > 200) { /* not from frames without light */ float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : .25f; c->rg += a * (rg - c->rg); c->bg += a * (bg - c->bg); }
+		if (c->seq % (c->seq < 40 ? 8 : 24) == 1 && c->us > 200 && !c->hold) { /* not from frames without light */ float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : .25f; c->rg += a * (rg - c->rg); c->bg += a * (bg - c->bg); }
 		c->held[c->nheld++] = b.index;
 		while (c->nheld > 2 && (c->nheld > HOLD || c->nheld + c->nfrozen > c->nb - 5)) { queue(c, c->held[0]); memmove(c->held, c->held + 1, --c->nheld * sizeof *c->held); }
 		g_mutex_unlock(&c->lock);
@@ -565,7 +593,7 @@ static gpointer copy_run(gpointer p)
 {
 	Copy *k = p; PppCamera *c = k->c; Shot *s = k->s;
 	for (int i = 0; i < s->n; i++) { s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride, s->gain, NULL); if (!i) quick(c, s, s->f[0], c->white, NULL); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
-	submit(s); g_free(k); return NULL;
+	part_done(s); g_free(k); return NULL;
 }
 /* Astro: frames of up to 0.7 s for a minute, added up on a thread of their own as they come (astro.c). The lens stays where
  * it was: focus on something far before. */
@@ -584,10 +612,10 @@ static gpointer astro_run(gpointer p)
 }
 void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, gboolean raw, PppDone done, gpointer data)
 {
-	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); s->nblack = NBLACK; s->push = 1; g_atomic_int_inc(&pending);
-	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom;
+	Shot *s = g_new0(Shot, 1); s->m = c->m; s->plain = c->plain; s->path = g_strdup(path); s->orient = orient; s->raw = raw; s->done = done; s->data = data; s->t0 = g_get_monotonic_time(); s->nblack = NBLACK; s->push = 1; s->parts = 1; g_atomic_int_inc(&pending);
+	g_mutex_lock(&c->lock); s->rg = c->rg; s->bg = c->bg; s->ev = c->ev; s->zoom = c->zoom; if (!c->m->front && mode != PPP_MODE_ASTRO && (c->burnt > .0004f || g_getenv("PPP_BRACKET"))) s->shorts = SHORTS;
 	if (mode == PPP_MODE_PHOTO && c->want && !c->want->fixed && !c->failure) { /* a second tap while the first burst is still coming in: next in line */
-		s->mb = (s->zoom >= 1.95 ? HOLD : BURST) * ((c->m->eng->w * c->m->eng->h) >> 19); s->target = s->zoom >= 1.95 ? HOLD : BURST; Shot *l = c->want; int k = 0; while (l->next) { l = l->next; k++; }
+		s->mb = ((s->zoom >= 1.95 ? HOLD : BURST) + s->shorts) * ((c->m->eng->w * c->m->eng->h) >> 19); s->target = s->zoom >= 1.95 ? HOLD : BURST; Shot *l = c->want; int k = 0; while (l->next) { l = l->next; k++; }
 		if (k < 3 && g_atomic_int_add(&pending_mb, s->mb) + s->mb <= 1300) { l->next = s; g_mutex_unlock(&c->lock); return; }
 		s->error = g_strdup("Очередь снимков полна, подождите немного"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return;
 	}
@@ -596,7 +624,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 	 * filter and no network, came close on the yard at night. Not for zoom. With the front camera too, in shorter frames: a face is never quite still. */
 	gboolean face = FALSE;
 	if (mode == PPP_MODE_PHOTO && s->zoom < 1.95 && c->tev > 150000) { mode = PPP_MODE_NIGHT; face = c->m->front; g_message("dark: taken as a night photo"); }
-	s->mb = mode == PPP_MODE_ASTRO ? 220 : (mode == PPP_MODE_PHOTO ? s->zoom >= 1.95 ? HOLD : BURST : 20) * ((c->m->eng->w * c->m->eng->h) >> 19);
+	s->mb = mode == PPP_MODE_ASTRO ? 220 : ((mode == PPP_MODE_PHOTO ? s->zoom >= 1.95 ? HOLD : BURST : 20) + s->shorts) * ((c->m->eng->w * c->m->eng->h) >> 19);
 	if (g_atomic_int_add(&pending_mb, s->mb) + s->mb > 1300) { s->error = g_strdup("Очередь снимков полна, подождите немного"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
 	/* stars need a dark sky: a lit yard comes out better as a tripod shot */
 	if (mode == PPP_MODE_ASTRO && c->tev < 900000 && !g_getenv("PPP_STARS")) { mode = PPP_MODE_TRIPOD; g_message("too light for stars, taken as a tripod shot"); }
@@ -625,6 +653,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 	if (s->n < BURST - 2 || c->fstate == PPP_FOCUS_SEEKING) { /* the scene has just changed: let focus and exposure settle, then take new frames */
 		s->n = 0; s->target = want; c->want = s; c->wskip = 0; g_mutex_unlock(&c->lock); g_free(k); return;
 	}
+	if (s->shorts) { s->parts = 2; s->target = s->n; c->want = s; brief(c, s, s->us, s->gain); }
 	c->nheld = keep; c->nfrozen = s->n; g_mutex_unlock(&c->lock); g_thread_unref(g_thread_new("copy", copy_run, k));
 }
 
@@ -794,7 +823,10 @@ void ppp_camera_free(PppCamera *c)
 	if (!c) return; g_atomic_int_set(&c->quit, 1); if (c->thread) g_thread_join(c->thread);
 	for (;;) { g_mutex_lock(&c->lock); int k = c->nfrozen; g_mutex_unlock(&c->lock); if (!k) break; g_usleep(5000); }
 	if (c->want && c->want->astro) { c->want->quick = NULL; g_async_queue_push(c->want->q, c->want); c->want = NULL; } /* its frames live in the sums, not in f[]: finish with what there is */
-	for (Shot *w = c->want, *next; w; w = next) { next = w->next; for (int i = 0; i < w->n; i++) g_free(w->f[i]); w->n = 0; g_free(w->seen); w->seen = NULL; g_free(w->pat); w->pat = NULL; w->error = g_strdup("Съёмка прервана"); g_idle_add(finished, w); }
+	for (Shot *w = c->want, *next; w; w = next) { next = w->next;
+		if (w->brief && !w->fixed) { /* the burst itself is complete */ while (w->nshort) g_free(w->f[w->n + --w->nshort]); part_done(w); continue; }
+		for (int i = 0; i < w->nshort; i++) g_free(w->f[w->n + i]);
+		w->nshort = 0; for (int i = 0; i < w->n; i++) g_free(w->f[i]); w->n = 0; g_free(w->seen); w->seen = NULL; g_free(w->pat); w->pat = NULL; w->error = g_strdup("Съёмка прервана"); g_idle_add(finished, w); }
 	if (c->lfd >= 0) last_focus = c->fpos; ppp_video_free(c);
 	int t = CAPTURE; if (c->vfd >= 0) ioctl(c->vfd, VIDIOC_STREAMOFF, &t);
 	for (int i = 0; i < NBUF; i++) { if (c->b[i].map) munmap(c->b[i].map, c->b[i].len); if (c->b[i].fd >= 0) close(c->b[i].fd); }

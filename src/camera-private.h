@@ -31,6 +31,7 @@ typedef struct {
 #define NBUF 24
 #define HOLD 12                 /* finished frames kept for an instant shot */
 #define BURST 8
+#define SHORTS 3                /* frames of less light for burnt out places */
 #define CAPTURE V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
 #define FOCUS_MIN 60
 #define FOCUS_MAX 700
@@ -48,7 +49,7 @@ typedef struct { guint8 *map; size_t len; int fd; float us, gain; int focus; gui
 #define DEEP_BLACK 64       /* where dark_fix puts black: at the sensor's own 16 every twelfth sample of a dark frame hits zero */
 #define DEEP_GAIN 7.95f     /* all of the analogue gain and none of the digital */
 #define PATCHES (32 * 24)
-typedef struct Shot { guint8 *f[32]; int n, target; gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ gboolean deep; float push; int nblack; /* front, long shots: frames as the sensor gave them, brightened by push in dark_fix */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; int mb; float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk, learn; guint16 *pat; int npat; /* sum of frames without light, see pattern_learn; learn: how many of them more than NBLACK */ float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
+typedef struct Shot { guint8 *f[32]; int n, target; gboolean dark, plain; gboolean fixed; /* exposure chosen for this burst */ gboolean deep; float push; int nblack; /* front, long shots: frames as the sensor gave them, brightened by push in dark_fix */ float us, gain; double rg, bg, ev, zoom; char *path; int orient; gboolean raw; PppDone done; gpointer data; gint64 t0; char *error; int used; double secs; const Model *m; int mb; int shorts, nshort; /* frames of less light wanted after the burst and taken so far: f[n] and on */ gboolean brief; /* they are being taken */ float sus, sgain; gint parts; /* what is still to come before it can be developed */ float (*seen)[32 * 24][4]; /* patches of every frame, against the table's black level */ float bk[32 * 24][4]; int nbk, learn; guint16 *pat; int npat; /* sum of frames without light, see pattern_learn; learn: how many of them more than NBLACK */ float over[4]; /* the same of frames without light, see black_frame; astro: what they said */ struct Shot *next; struct Astro *astro; GAsyncQueue *q; gint64 limit; PppQuick quick; gpointer quick_data; } Shot;
 
 /* what the viewfinder needs of the newest frame, under a lock of its own */
 typedef struct { gboolean ok; int id; float gain, mean, level, white, rg, bg, step, px, py, sx, sy; } View;
@@ -66,7 +67,7 @@ struct _PppCamera {
 	float mean, level;                            /* brightness of the newest frame, and its slow average */ float rg, bg, white;                          /* light estimate, 97th percentile for display */
 	float roix, roiy; gboolean tapped; gint64 tap_until;
 	PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; int poslast; int sweep; float swept[8], ftrack; float pd, pdconf;
-	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain; int nudged; gint64 set_at;
+	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain; float burnt; /* share of the picture that is burnt out */ int hold; /* frames of another exposure on the way: the viewfinder keeps its brightness */ int nudged; gint64 set_at;
 	guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy, step; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
 	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev;
 	int steadiness;

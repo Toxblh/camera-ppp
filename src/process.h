@@ -12,6 +12,8 @@ typedef struct {
 	int bits;               /* 0 or 8: uint8_t, 10: native uint16_t with bits 0..9 populated */
 	int plain;              /* front: taken with the sensor's pixel filter off */
 	double black10;         /* black level of 10-bit frames, 0: the sensor's own */
+	int shorts;             /* so many of the frames, the last ones, got less light, for what is burnt out in the others */
+	double less, short_gain;        /* how many times less, and their gain */
 } PppShot;
 
 #define PPP_LIVE 3              /* bytes_per_sample for memory straight from the camera driver: high 8 bits first, low 2 on top of the second byte */
@@ -21,6 +23,7 @@ typedef struct {
 	double shake;           /* largest frame-to-reference shift, sensor pixels */
 	double ms_align, ms_merge, ms_finish, ms_total;
 	double wb_r, wb_b;
+	double burnt;           /* share of the photo taken from the short frames */
 	/* HDR gain map, 8 bits, 0..gain_max stops, to be freed by the caller; NULL when nothing in the scene is brighter than white */
 	uint8_t *gain; int gain_w, gain_h; float gain_max;
 } PppReport;

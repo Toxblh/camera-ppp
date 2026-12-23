@@ -310,7 +310,7 @@ static void estimate_light(const uint8_t *raw, int stride, int bps, float *orr, 
 /* Horizontal interpolation of the 17 lens rows. */
 typedef struct { float lens[3][17][W]; } Rows;
 typedef struct { uint16_t *l[5]; int w[5], h[5]; } Pyr;
-typedef struct {
+typedef struct Job {
 	atomic_int failed, nspecks; uint8_t *mark;
 	int n, ref, wide, deep; uint8_t **raw; float shot, read, black; Pyr pyr[MAXN];
 	float fu[MAXN][TY][TX], fv[MAXN][TY][TX];   /* flow, half-size pixels */
@@ -321,6 +321,7 @@ typedef struct {
 	uint8_t *gain; float gain_max;
 	float norm, spread, ev; int fine; float *ab[4]; int lw, lh;
 	uint8_t *rgb;
+	struct Job *shorts; float less, burnt; uint8_t *hot, *lift; uint8_t (*need)[BX];   /* bracketing, see lights() */
 } Job;
 
 /* ---- preparation ---- */
@@ -754,6 +755,7 @@ static void merge_tile(int task, void *p)
 	int row = fine ? task/4 : task, by = row+(fine ? RY0/BLK : 0);
 	for (int col = 0; col*step < BX; col++) {
 		int bx = col+(fine ? RX0/BLK : 0);
+		if (j->need && !j->need[row*step][col*step]) continue;
 		Accum acc = {0}; float sw = 0, sw2 = 0;
 		int x0 = bx*BLK, y0 = by*BLK;
 		float width = 4.5f, more = 1; Hit hit[MAXN]; int id[MAXN], hits = 0;
@@ -817,6 +819,7 @@ static void reconstruct(int t, void *p)
 	int y0 = t*32, y1 = MIN(y0+32,H);
 	for (int x0 = 0; x0 < W; x0 += P) {
 		int w = MIN(P,W-x0);
+		if (j->need) { int any = 0; for (int b = y0/BLK; b < MIN(y0/BLK+2,BY); b++) for (int a = x0/BLK; a < MIN((x0+P)/BLK,BX); a++) any |= j->need[b][a]; if (!any) continue; }
 		float row[5][10][M];
 		for (int y = y0-2; y <= y1+1; y++) {
 			int sy = CLAMP(y,0,H-1);
@@ -883,10 +886,12 @@ static void reconstruct(int t, void *p)
 }
 
 /* ---- finish ---- */
+static float g_lift[256];       /* 2^(i/32) */
 static inline void colour(const Job *j, size_t i, float *o)
 {
 	float r = j->mrg[0][i] - 512.f, g = j->mrg[1][i] - 512.f, b = j->mrg[2][i] - 512.f; const float *m = j->m;
 	o[0] = (m[0] * r + m[1] * g + m[2] * b) * j->norm; o[1] = (m[3] * r + m[4] * g + m[5] * b) * j->norm; o[2] = (m[6] * r + m[7] * g + m[8] * b) * j->norm;
+	if (j->lift && j->lift[i]) { const float k = g_lift[j->lift[i]]; o[0] *= k; o[1] *= k; o[2] *= k; }
 }
 #define LUMA(o) (.2126f * (o)[0] + .7152f * (o)[1] + .0722f * (o)[2])
 static int cmpf(const void *a, const void *b) { float x = *(const float *) a, y = *(const float *) b; return (x > y) - (x < y); }
@@ -1177,6 +1182,100 @@ static void free_pyramids(Job *j)
 	}
 }
 
+/* ---- lights ----
+ * What is burnt out in the burst comes from a few frames with less light. They are a burst of their own, merged only where needed:
+ * aligned to the reference of the others, which works because lamps and windows are a small part of what the tiles see. */
+static int shorts_align(Job *j, uint8_t **raw, const PppShot *shot)
+{
+	Job *s = calloc(1, sizeof *s); if (!s) return -1;
+	j->shorts = s; atomic_init(&s->failed,0); s->n = shot->shorts; s->wide = j->wide; s->black = j->black; s->raw = raw; s->fine = j->fine; j->less = shot->less;
+	noise_params(shot->short_gain,s->wide,shot->plain,&s->shot,&s->read); memcpy(s->wb,j->wb,sizeof s->wb);
+	s->trust = malloc(sizeof *s->trust * s->n); if (!s->trust) return -1;
+	par(s->n, prep, s); if (s->failed) return -1;
+	/* To each other first: they see what is in the lights, the others do not. Then the first of them to the reference, its pyramid as if
+	 * it had got as much light, burnt places included. */
+	s->ref = 0; par(s->n, align, s);
+	for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) cell_mean(raw[0],x*BLK,y*BLK,s->wide,s->means[y][x]);
+	par(s->n, trust, s); if (s->failed) return -1;
+	const float b = 4*s->black; for (int l = 0; l < 5; l++) { uint16_t *q = s->pyr[0].l[l]; const size_t n = (size_t) s->pyr[0].w[l]*s->pyr[0].h[l]; for (size_t k = 0; k < n; k++) { float v = (q[k]-b)*j->less+b; q[k] = CLAMP(v,0.f,1020.f); } }
+	float (*u0)[TX] = malloc(sizeof(float)*TY*TX*2), (*v0)[TX] = u0+TY; if (!u0) return -1;
+	s->ref = s->n; s->pyr[s->n] = j->pyr[j->ref]; align(0, s); memset(&s->pyr[s->n],0,sizeof(Pyr)); s->ref = -1; memcpy(u0,s->fu[0],sizeof s->fu[0]); memcpy(v0,s->fv[0],sizeof s->fv[0]);
+	for (int i = 1; i < s->n; i++) { static float du[TY][TX], dv[TY][TX]; for (int y = 0; y < TY; y++) for (int x = 0; x < TX; x++) flow_at(s,i,(x+.5f)*TILE+u0[y][x],(y+.5f)*TILE+v0[y][x],&du[y][x],&dv[y][x]); for (int y = 0; y < TY; y++) for (int x = 0; x < TX; x++) { s->fu[i][y][x] = u0[y][x]+du[y][x]; s->fv[i][y][x] = v0[y][x]+dv[y][x]; } }
+	free(u0);
+	/* Inside a burnt place nothing tells whether the frames fit, so the rest of the picture must. */
+	for (int i = 0; i < 1; i++) {
+		const uint16_t *A = j->pyr[j->ref].l[3], *B = s->pyr[i].l[3]; const int w = s->pyr[i].w[3], h = s->pyr[i].h[3]; double n = 1e-9, sa = 0, sb = 0, aa = 0, bb = 0, ab = 0;
+		for (int y = 1; y < h-1; y++) for (int x = 1; x < w-1; x++) {
+			float u, v; flow_at(s,i,x*8+4,y*8+4,&u,&v); const float X = x+u*.125f, Y = y+v*.125f; const int xi = floorf(X), yi = floorf(Y); if (xi < 0 || yi < 0 || xi+1 >= w || yi+1 >= h) continue;
+			const uint16_t *q = B+yi*w+xi; const float f = X-xi, g = Y-yi, p1 = (1-g)*((1-f)*q[0]+f*q[1])+g*((1-f)*q[w]+f*q[w+1]), r = A[y*w+x]; if (r > 800) continue;
+			const double c = sqrtf(MAX(r-b,0.f)+8), d = sqrtf(MAX(p1-b,0.f)+8); n++; sa += c; sb += d; aa += c*c; bb += d*d; ab += c*d;
+		}
+		const double fit = (ab/n-sa/n*sb/n)/sqrt(MAX((aa/n-sa/n*sa/n)*(bb/n-sb/n*sb/n),1e-12)); for (int k = 0; k < s->n; k++) s->sharp[k] = fit > .9 ? 1 : 0;
+#ifdef FITS
+		fprintf(stderr,"short %d fits %.3f, moved %.0f px\n",i,fit,s->shake[i]);
+#endif
+	}
+	/* what the frames think of each other was found on the grid of the first of them: move it to the reference's */
+	float (*T)[BX] = malloc(sizeof(float)*BY*BX); if (!T) return -1;
+	for (int i = 0; i <= s->n; i++) {
+		float (*o)[BX] = i < s->n ? s->trust[i] : s->width; memcpy(T,o,sizeof(float)*BY*BX);
+		for (int y = 0; y < BY; y++) for (int x = 0; x < BX; x++) { float u, v; flow_at(s,0,x*8+4,y*8+4,&u,&v); o[y][x] = T[CLAMP((int)lrintf(y+v*.125f),0,BY-1)][CLAMP((int)lrintf(x+u*.125f),0,BX-1)]; }
+		if (i < s->n) s->drop[i] = s->sharp[i];
+	}
+	free(T);
+	s->ref = 0; free_pyramids(s); return s->failed ? -1 : 0;
+}
+/* where the merged samples come near the end of the scale; half size, a little wider than the lights themselves: at their rim
+ * burnt samples have already been averaged with good ones */
+static void hot_rows(int t, void *p)
+{
+	Job *j = p; const float a = (185+j->black)*SCALE, k = 255/(40*SCALE);
+	for (int y = t*16; y < MIN(t*16+16,GH); y++) for (int x = 0; x < GW; x++) {
+		int m = 0; for (int c = 0; c < 3; c++) { const uint16_t *q = j->mrg[c]+(size_t)2*y*W+2*x; m = MAX(m,MAX(MAX(q[0],q[1]),MAX(q[W],q[W+1]))); }
+		float v = (m-a)*k; j->hot[(size_t)y*GW+x] = CLAMP(v,0.f,255.f);
+	}
+}
+static int hot_find(Job *j)
+{
+	const size_t n = (size_t)GW*GH; j->hot = malloc(n); uint8_t *t = malloc(n); if (!j->hot || !t) { free(t); return -1; }
+	par((GH+15)/16, hot_rows, j);
+	size_t sum = 0; for (size_t i = 0; i < n; i++) sum += j->hot[i] > 127; j->burnt = sum/(float)n;
+	if (sum < 40) { free(j->hot); j->hot = NULL; free(t); return 0; }
+	/* wider by two, then soft */
+	for (int y = 0; y < GH; y++) { const uint8_t *q = j->hot+(size_t)y*GW; uint8_t *o = t+(size_t)y*GW; for (int x = 0; x < GW; x++) { int m = 0; for (int d = -2; d <= 2; d++) m = MAX(m,q[CLAMP(x+d,0,GW-1)]); o[x] = m; } }
+	for (int y = 0; y < GH; y++) { uint8_t *o = j->hot+(size_t)y*GW; memset(o,0,GW); for (int d = -2; d <= 2; d++) { const uint8_t *q = t+(size_t)CLAMP(y+d,0,GH-1)*GW; for (int x = 0; x < GW; x++) o[x] = MAX(o[x],q[x]); } }
+	for (int y = 0; y < GH; y++) { const uint8_t *q = j->hot+(size_t)y*GW; uint8_t *o = t+(size_t)y*GW; for (int x = 0; x < GW; x++) { int m = 0; for (int d = -1; d <= 1; d++) m += q[CLAMP(x+d,0,GW-1)]; o[x] = m/3; } }
+	for (int y = 0; y < GH; y++) { const uint8_t *a = t+(size_t)MAX(y-1,0)*GW, *b = t+(size_t)y*GW, *c = t+(size_t)MIN(y+1,GH-1)*GW; uint8_t *o = j->hot+(size_t)y*GW; for (int x = 0; x < GW; x++) o[x] = (a[x]+b[x]+c[x])/3; }
+	free(t); return 0;
+}
+static void lights_rows(int t, void *p)
+{
+	Job *j = p; Job *s = j->shorts; const float less = j->less;
+	for (int by = t; by <= t; by++) for (int bx = 0; bx < BX; bx++) {
+		if (!s->need[by][bx]) continue; float sum = 0;
+		for (int y = by*BLK; y < by*BLK+BLK; y++) for (int x = bx*BLK; x < bx*BLK+BLK; x++) {
+			float w = j->hot[(size_t)(y/2)*GW+x/2]*(1.f/255); if (w <= 0) continue; const size_t i = (size_t)y*W+x;
+			float a[3], b[3], top = 0; for (int c = 0; c < 3; c++) { a[c] = j->clean[c][i]-512.f; b[c] = (s->clean[c][i]-512.f)*less; }
+			/* something that has moved away: a burnt place cannot be darker than burnt */
+			const float ya = a[0]+2*a[1]+a[2], yb = b[0]+2*b[1]+b[2]; w *= CLAMP((yb/MAX(ya,1.f)-.6f)*4,0.f,1.f); sum += w;
+			for (int c = 0; c < 3; c++) { a[c] += w*(b[c]-a[c]); top = MAX(top,a[c]); }
+			int e = 0; if (top > 60000.f) e = MIN((int)ceilf(32*flog2(top*(1.f/60000.f))),255); const float k = 1/g_lift[e]; j->lift[i] = e;
+			for (int c = 0; c < 3; c++) j->clean[c][i] = CLAMP(a[c]*k+512.5f,0.f,65535.f);
+		}
+		sum *= 1.f/(BLK*BLK); const float noise = s->power[by][bx]*s->shot*less/j->shot; j->power[by][bx] += sum*(MAX(noise,j->power[by][bx])-j->power[by][bx]);
+	}
+}
+static int lights(Job *j)
+{
+	Job *s = j->shorts; s->rows = j->rows; s->need = calloc(BY, BX); j->lift = calloc(W, H); if (!s->need || !j->lift) return -1;
+	for (int i = 0; i < 256; i++) g_lift[i] = exp2f(i/32.f);
+	for (int y = 0; y < GH; y++) for (int x = 0; x < GW; x++) if (j->hot[(size_t)y*GW+x]) { const int a = x/(BLK/2), b = y/(BLK/2); for (int v = MAX(b-1,0); v <= MIN(b+1,BY-1); v++) for (int u = MAX(a-1,0); u <= MIN(a+1,BX-1); u++) s->need[v][u] = 1; x |= BLK/2-1; }
+	for (int c = 0; c < 3; c++) { s->mrg[c] = calloc((size_t)W*H,2); s->clean[c] = calloc((size_t)W*H,2); if (!s->mrg[c] || !s->clean[c]) return -1; } /* only the parts in use take memory */
+	par(s->fine ? 4*((BY+1)/2) : BY, merge_tile, s); par((H+31)/32, reconstruct, s); par(BY, lights_rows, j);
+	for (int c = 0; c < 3; c++) { free(s->mrg[c]); free(s->clean[c]); s->mrg[c] = s->clean[c] = NULL; }
+	return 0;
+}
+
 static int merge(Job *j)
 {
 	for (int c = 0; c < 3; c++) {
@@ -1188,7 +1287,9 @@ static int merge(Job *j)
 	if (!j->rows) return -1;
 	rows_init(j->rows, j->wb, j->fine);
 	par(j->fine ? 4*((BY+1)/2) : BY, merge_tile, j);
+	if (j->shorts) { int fit = 0; for (int i = 0; i < j->shorts->n; i++) fit += j->shorts->sharp[i] > 0; if (fit && hot_find(j)) return -1; }
 	par((H+31)/32, reconstruct, j);
+	if (j->hot && lights(j)) return -1;
 	/* Mean inverse effective frame count: the finish scales the sensor's
 	 * noise model by it. Measuring noise in the picture instead mistook
 	 * fine texture for noise and noise without its finest part for none. */
@@ -1213,7 +1314,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 	/* tiles allocate the same scratch over and over: do not hand it back in between */
 	mallopt(M_MMAP_THRESHOLD, 16 << 20); mallopt(M_TRIM_THRESHOLD, 64 << 20);
 #endif
-	double t0 = now_ms(), t1, t2, t3; int status = -1;
+	double t0 = now_ms(), t1, t2, t3; int status = -1; const int shorts = CLAMP(shot->shorts, 0, n-1); n -= shorts;
 	Job *j = calloc(1, sizeof *j);
 	if (!j) return -1;
 	atomic_init(&j->failed,0); atomic_init(&j->nspecks,0);
@@ -1238,6 +1339,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 		cell_mean(frames[j->ref],x*BLK,y*BLK,j->wide,j->means[y][x]);
 	par(n, trust, j);
 	if (j->failed) goto done;
+	if (shorts && shot->less > 1 && shorts_align(j,frames+n,shot)) goto done;
 	free_pyramids(j); t1 = now_ms();
 	if (merge(j)) goto done;
 	t2 = now_ms();
@@ -1248,7 +1350,7 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 #ifdef PROF
 	static const char *nm[] = { "load", "luma", "chroma", "sharpen", "tone" }; for (int i = 0; i < 5; i++) fprintf(stderr, "%s %.0f  ", nm[i], prof[i] / 1e3); fputc('\n', stderr);
 #endif
-	if (rep) { memset(rep, 0, sizeof *rep); rep->specks = atomic_load(&j->nspecks); rep->reference = j->ref; for (int i = 0; i < n; i++) { rep->used += i == j->ref || j->drop[i] >= .15f; rep->shake = MAX(rep->shake, j->shake[i]); } rep->ms_align = t1 - t0; rep->ms_merge = t2 - t1; rep->ms_finish = t3 - t2; rep->ms_total = t3 - t0; rep->wb_r = rg; rep->wb_b = bg; }
+	if (rep) { memset(rep, 0, sizeof *rep); rep->specks = atomic_load(&j->nspecks); rep->reference = j->ref; for (int i = 0; i < n; i++) { rep->used += i == j->ref || j->drop[i] >= .15f; rep->shake = MAX(rep->shake, j->shake[i]); } rep->ms_align = t1 - t0; rep->ms_merge = t2 - t1; rep->ms_finish = t3 - t2; rep->ms_total = t3 - t0; rep->wb_r = rg; rep->wb_b = bg; rep->burnt = j->burnt; }
 	status = 0;
 done:
 	free_pyramids(j);
@@ -1259,7 +1361,8 @@ done:
 	}
 	free(j->gain);
 	for (int k = 0; k < 4; k++) free(j->ab[k]);
-	free(j->rows); free(j->trust); free(j);
+	if (j->shorts) { Job *s = j->shorts; free_pyramids(s); for (int c = 0; c < 3; c++) { free(s->mrg[c]); free(s->clean[c]); } free(s->need); free(s->trust); free(s); }
+	free(j->hot); free(j->lift); free(j->rows); free(j->trust); free(j);
 #ifdef __GLIBC__
 	malloc_trim(0);
 #endif
