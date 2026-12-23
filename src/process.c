@@ -222,7 +222,7 @@ static const float *lens_table(int c) { if (g_lsc[1][0] == 0) lens_for(CAL_LAMP[
  * (LED and fluorescent street lights) changes both alike and must not pass for coolness. */
 static float warmth(float rg, float bg) { return expf((logf(rg / bg) - 1.328f) / 2.84f); }
 /* What the camera thread knows of the scene: gain and light (time x gain, us). */
-static float g_gain = 1, g_dim;
+static __thread float g_gain = 1, g_dim;   /* the photo thread asks as well */
 static void scene(float gain, float ev) { g_gain = gain; float t = CLAMP(logf(MAX(ev, 1.f) / 12000) / logf(8.f), 0.f, 1.f); g_dim = t * t * (3 - 2 * t); }
 /* What the black level of each colour site has over BLACK10, 10-bit units, order R G / G B. It grows with the gain, unlike
  * for unlike sites, and left the dark parts green (tools/black.c, the level after it has settled for three seconds). */
@@ -252,7 +252,7 @@ static void light_from_cells(const float cells[48 * 64][3], float *orr, float *o
 	const float P[3][2] = LIGHTS; float len[2], all; for (int i = 0; i < 2; i++) len[i] = hypotf(P[i+1][0] - P[i][0], P[i+1][1] - P[i][1]); all = len[0] + len[1];
 	/* Second axis: green tint, a factor on both ratios. Hardly any by day, when grass and trees would pass for it; up to a third
 	 * in the dark, where the light is made by lamps. The greatest agreement of cells wins, weighed by how likely such a light is. */
-	enum { NT = 48, NG = 24 }; const float G0 = -.06f, DG = .017f, wide = .035f + .13f * g_dim; static float hist[NT][NG], sm[NT][NG]; memset(hist, 0, sizeof hist); lens_table(0);
+	enum { NT = 48, NG = 24 }; const float G0 = -.06f, DG = .017f, wide = .035f + .13f * g_dim; float hist[NT][NG], sm[NT][NG]; memset(hist, 0, sizeof hist); lens_table(0);
 	for (int cy = 1; cy < 48; cy++) for (int cx = 1; cx < 64; cx++) {
 		float s[3]; memcpy(s, cells[cy * 64 + cx], sizeof s); int li = (cy * 16 / 48) * 17 + cx * 16 / 64;
 		for (int c = 0; c < 3; c++) s[c] *= g_lsc[c][li];
