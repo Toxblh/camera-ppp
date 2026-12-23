@@ -281,13 +281,25 @@ static void grain(const PppCamera *c, float gain, float left, float sn[9])
 #define NF 6
 #define NC 6
 #define OUT V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
-typedef struct Encoder { int fd; int dma[NF]; gboolean busy[NF]; int stride; guint size; guint8 *coded[NC]; size_t clen[NC]; int inside; gboolean on; } Encoder;
+typedef struct Encoder { int fd; int dma[NF]; gboolean busy[NF]; int stride; guint size; guint8 *coded[NC]; size_t clen[NC]; int inside; gboolean on; float share, over, load; int qp; } Encoder;
 static void enc_free(Encoder *e)
 {
 	if (!e) return; int t = OUT; if (e->on) { ioctl(e->fd, VIDIOC_STREAMOFF, &t); t = CAPTURE; ioctl(e->fd, VIDIOC_STREAMOFF, &t); }
 	for (int i = 0; i < NC; i++) if (e->coded[i]) munmap(e->coded[i], e->clen[i]); for (int i = 0; i < NF; i++) if (e->dma[i] >= 0) close(e->dma[i]); if (e->fd >= 0) close(e->fd); g_free(e);
 }
 static gboolean enc_queue_coded(Encoder *e, int i) { struct v4l2_plane p = { .length = e->clen[i] }; struct v4l2_buffer b = { .index = i, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; return ioctl(e->fd, VIDIOC_QBUF, &b) == 0; }
+/* How coarse the next frame is (QP), after one of so many bytes. The driver's own control makes the frames that begin a group the
+ * coarsest: once a second flat walls lost their grain at a blow and got it back within half a second. Here they are finer than the rest,
+ * and what needs less than the bit rate at FINEST gets less. bits * 2^(QP / 6) is what a frame asks for, whatever its QP. */
+#define BITRATE 17000000
+#define FINEST 18
+#define FIRST 6                 /* so much finer are the first frames of a group */
+static void enc_rate(Encoder *e, gsize bytes, gboolean key)
+{
+	const float bits = bytes * 8.f; e->over = CLAMP(e->over + bits - e->share, -2 * e->share, 10 * e->share);
+	if (!key) { const float c = bits * exp2f(e->qp / 6.f); e->load = e->load > 0 ? (e->load + c) / 2 : c; e->qp = CLAMP(lrintf(6 * log2f(e->load / MAX(e->share - e->over / 15, e->share / 4))), MAX(e->qp - 4, FINEST), MIN(e->qp + 4, 51)); }
+	ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, e->qp); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, e->qp - FIRST);
+}
 static Encoder *enc_new(int bitrate)
 {
 	Encoder *e = g_new0(Encoder, 1); e->fd = -1; for (int i = 0; i < NF; i++) e->dma[i] = -1; const char *step = "open";
@@ -297,7 +309,8 @@ static Encoder *enc_new(int bitrate)
 	memset(&f, 0, sizeof f); f.type = OUT; f.fmt.pix_mp.width = FW; f.fmt.pix_mp.height = FH; f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12; f.fmt.pix_mp.num_planes = 1; f.fmt.pix_mp.colorspace = V4L2_COLORSPACE_REC709; f.fmt.pix_mp.ycbcr_enc = V4L2_YCBCR_ENC_709; f.fmt.pix_mp.xfer_func = V4L2_XFER_FUNC_709; f.fmt.pix_mp.quantization = V4L2_QUANTIZATION_LIM_RANGE;
 	step = "raw format"; if (ioctl(e->fd, VIDIOC_S_FMT, &f) || f.fmt.pix_mp.height < FH) goto bad; e->stride = f.fmt.pix_mp.plane_fmt[0].bytesperline; e->size = f.fmt.pix_mp.plane_fmt[0].sizeimage;
 	struct v4l2_streamparm sp = { .type = OUT }; sp.parm.output.timeperframe = (struct v4l2_fract) { 1, 30 }; ioctl(e->fd, VIDIOC_S_PARM, &sp);
-	ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_BITRATE, bitrate); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, 30); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_4_0); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
+	ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_BITRATE, bitrate); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 0); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, 60); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_4_0); ppp_set_ctrl(e->fd, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
+	e->share = bitrate / 30.f; e->qp = 22; enc_rate(e, 0, TRUE); e->over = 0;
 	struct v4l2_requestbuffers q = { .count = NF, .type = OUT, .memory = V4L2_MEMORY_MMAP }; step = "raw buffers"; if (ioctl(e->fd, VIDIOC_REQBUFS, &q) || q.count < NF) goto bad;
 	for (int i = 0; i < NF; i++) { struct v4l2_exportbuffer x = { .type = OUT, .index = i, .flags = O_RDWR | O_CLOEXEC }; if (ioctl(e->fd, VIDIOC_EXPBUF, &x)) goto bad; e->dma[i] = x.fd; }
 	q = (struct v4l2_requestbuffers) { .count = NC, .type = CAPTURE, .memory = V4L2_MEMORY_MMAP }; step = "coded buffers"; if (ioctl(e->fd, VIDIOC_REQBUFS, &q) || q.count < NC) goto bad;
@@ -312,7 +325,7 @@ static void enc_drain(Encoder *e, GstAppSrc *src, int ms)
 	for (;;) { struct v4l2_plane p = { 0 }; struct v4l2_buffer b = { .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; if (ioctl(e->fd, VIDIOC_DQBUF, &b)) break; e->busy[b.index] = FALSE; }
 	for (;;) {
 		struct v4l2_plane p = { 0 }; struct v4l2_buffer b = { .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; if (ioctl(e->fd, VIDIOC_DQBUF, &b)) break; e->inside--;
-		if (p.bytesused > p.data_offset && !(b.flags & V4L2_BUF_FLAG_ERROR)) { gsize n = p.bytesused - p.data_offset; GstBuffer *g = gst_buffer_new_allocate(NULL, n, NULL); gst_buffer_fill(g, 0, e->coded[b.index] + p.data_offset, n); GST_BUFFER_PTS(g) = GST_BUFFER_DTS(g) = b.timestamp.tv_sec * GST_SECOND + b.timestamp.tv_usec * GST_USECOND; GST_BUFFER_DURATION(g) = GST_SECOND / 30; if (!(b.flags & V4L2_BUF_FLAG_KEYFRAME)) GST_BUFFER_FLAG_SET(g, GST_BUFFER_FLAG_DELTA_UNIT); gst_app_src_push_buffer(src, g); }
+		if (p.bytesused > p.data_offset && !(b.flags & V4L2_BUF_FLAG_ERROR)) { gsize n = p.bytesused - p.data_offset; GstBuffer *g = gst_buffer_new_allocate(NULL, n, NULL); gst_buffer_fill(g, 0, e->coded[b.index] + p.data_offset, n); GST_BUFFER_PTS(g) = GST_BUFFER_DTS(g) = b.timestamp.tv_sec * GST_SECOND + b.timestamp.tv_usec * GST_USECOND; GST_BUFFER_DURATION(g) = GST_SECOND / 30; if (!(b.flags & V4L2_BUF_FLAG_KEYFRAME)) GST_BUFFER_FLAG_SET(g, GST_BUFFER_FLAG_DELTA_UNIT); gst_app_src_push_buffer(src, g); enc_rate(e, n, b.flags & V4L2_BUF_FLAG_KEYFRAME); }
 		enc_queue_coded(e, b.index);
 	}
 }
@@ -409,7 +422,7 @@ gboolean ppp_camera_dump(PppCamera *c, const char *path, int n)
 gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **error)
 {
 	Video *v = c->v; if (!v || v->pipe) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "Запись уже идёт"); return FALSE; } if (!gst_init_check(NULL, NULL, error)) return FALSE;
-	Encoder *enc = enc_new(17000000); if (!enc) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Аппаратный кодер H.264 недоступен"); return FALSE; }
+	Encoder *enc = enc_new(BITRATE); if (!enc) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Аппаратный кодер H.264 недоступен"); return FALSE; }
 	/* EXIF orientation -> container rotation */
 	const char *turn = orient == 6 ? "rotate-90" : orient == 3 ? "rotate-180" : orient == 8 ? "rotate-270" : "rotate-0";
 	g_autofree char *d = g_strdup("appsrc name=v is-live=true do-timestamp=false format=time caps=\"video/x-h264,stream-format=byte-stream,alignment=au,width=1920,height=1080,framerate=30/1\" ! h264parse ! queue max-size-time=4000000000 max-size-bytes=0 ! mux. "
