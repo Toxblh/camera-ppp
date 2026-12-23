@@ -37,7 +37,7 @@ struct Video {
 	float path[HIST][3], soft[3]; gint64 stamp[HIST]; guint n; float rho; int level; float left_over; /* of the noise, for the film filter */
 	/* the gyroscope, while filming: how the phone had turned at the middle of a frame (when), averaged over its rows as the picture's
 	 * measure is, for the frames gy0..gy1; the rest is what the picture saw besides; cam: path with both */
-	Gyro *gyro; gint64 boot, when[HIST]; float turn[HIST][3], rest[HIST][3], cam[HIST][3], drift[3], away, trust, was[2][2], kk[2], bb[2], ee[2]; guint gy0, gy1, guided; int agreed; float hold[4]; gboolean steered; float blocks;
+	Gyro *gyro; gint64 boot, when[HIST]; float turn[HIST][3], rest[HIST][3], cam[HIST][3], drift[3], trust, was[2][2], kk[2], bb[2], ee[2]; guint gy0, gy1, guided; int agreed; float hold[4]; gboolean steered; float blocks;
 	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; struct Encoder *enc; GThread *filmer, *film_thread;
 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
 	guint8 lin[256]; float linf[256];
@@ -189,9 +189,7 @@ static void steady(PppCamera *c, const guint8 *y, int stride)
 	const gboolean known = v->pvalid && turned(c, v->when[(n - 1) % HIST], g0) && turned(c, v->when[n % HIST], g); if (known) for (int a = 0; a < 3; a++) { g[a] -= g0[a]; if (!v->steered) v->drift[a] = v->vel[a] - g[a]; v->vel[a] = g[a] + v->drift[a]; } v->steered |= known;
 	if (v->pvalid) {
 		const int seen = steady_motion(p4, p8, q4, q8, W4, H4, v->vel, known, d); v->blocks += .1f * (seen - v->blocks); if (known && seen) agree(v, d, g);
-		/* the picture jumps in a phone that hardly turns: somebody walks by, close. Believed only when it stays. A phone that is carried
-		 * about turns too, there the picture is right */
-		if (known && seen) { if (hypotf(d[0] - v->vel[0], d[1] - v->vel[1]) > 8 + v->away && hypotf(g[0], g[1]) < 8) { v->away++; memcpy(d, v->vel, sizeof d); } else { for (int a = 0; a < 3; a++) v->drift[a] += (v->away ? 1 : .3f) * (d[a] - v->vel[a]); v->away = 0; } }
+		if (known && seen) for (int a = 0; a < 3; a++) v->drift[a] += .3f * (d[a] - v->vel[a]);
 		/* nothing to see: the gyroscope's drift, up to 5 px a frame, must not pass for a movement, so of it only what is quicker than a second */
 		if (known && !seen) for (int a = 0; a < 3; a++) v->drift[a] -= .05f * (g[a] + v->drift[a]);
 		leftover(c, p4, q4, W4, H4, d); up = brighter(v, p4, q4, W4, H4, d);
@@ -481,7 +479,7 @@ gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **
 	if (gst_element_set_state(p, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) { enc_free(enc); gst_element_set_state(p, GST_STATE_NULL); gst_object_unref(p); g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Кодер видео не запустился"); return FALSE; }
 	Gyro *gyro = v->level ? gyro_open() : NULL; struct timespec mono, boot; clock_gettime(CLOCK_MONOTONIC, &mono); clock_gettime(CLOCK_BOOTTIME, &boot);
 	GstElement *s = gst_bin_get_by_name(GST_BIN(p), "v"); gst_app_src_set_latency(GST_APP_SRC(s), 700 * GST_MSECOND, GST_CLOCK_TIME_NONE); gst_element_send_event(s, gst_event_new_tag(gst_tag_list_new(GST_TAG_IMAGE_ORIENTATION, turn, NULL))); g_mutex_lock(&c->lock); v->file = g_strdup(path); v->pipe = p; v->frames = v->lost = 0; v->rec0 = g_get_monotonic_time(); v->src = s; v->nfifo = 0; v->stopping = FALSE;
-	v->gyro = gyro; v->boot = (boot.tv_sec - mono.tv_sec) * 1000000000ll + boot.tv_nsec - mono.tv_nsec; v->trust = 1; v->away = 0; v->agreed = v->guided = 0; v->gy1 = v->n; v->gy0 = v->n + 1; v->hold[3] = 0; v->steered = FALSE; memset(v->kk, 0, sizeof v->kk); memset(v->bb, 0, sizeof v->bb); memset(v->ee, 0, sizeof v->ee);
+	v->gyro = gyro; v->boot = (boot.tv_sec - mono.tv_sec) * 1000000000ll + boot.tv_nsec - mono.tv_nsec; v->trust = 1; v->agreed = v->guided = 0; v->gy1 = v->n; v->gy0 = v->n + 1; v->hold[3] = 0; v->steered = FALSE; memset(v->kk, 0, sizeof v->kk); memset(v->bb, 0, sizeof v->bb); memset(v->ee, 0, sizeof v->ee);
 	/* the held viewfinder buffers go back now; from here on the film thread returns them */
 	for (int i = 0; i < v->nheld; i++) give(c, v->held[i]); v->nheld = 0; if (!v->jobs) v->jobs = g_async_queue_new(); v->enc = enc; v->filmer = g_thread_new("film", film, c); v->film_thread = v->filmer; g_mutex_unlock(&c->lock); return TRUE;
 }
