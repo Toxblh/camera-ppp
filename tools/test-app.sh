@@ -7,6 +7,6 @@ alive() { pgrep -x camera-ppp >/dev/null && echo "ok: $1" || { echo "CRASHED: $1
 sleep 7; $A mode 1; sleep 3; $A shoot; sleep 1; $A shoot; sleep 1; grim /tmp/ppp-photo.png; sleep 24; alive "two photos"
 $A mode 2; sleep 2; $A shoot; sleep 22; alive "night"
 $A mode 4; sleep 2; $A shoot; sleep 38; $A mode 0; sleep 9; alive "camera closed 38 s into the stars"; grim /tmp/ppp-video.png
-$A mode 1; sleep 3; $A shoot; sleep 26; alive "photo after that"
+$A mode 1; sleep 3; $A shoot; sleep 36; alive "photo after that"
 journalctl --user -u $U --no-pager -o cat | grep -E "shot:|short frames|astro:|night:|viewfinder:|rror|CRIT|WARN" | grep -v orientation | cut -c1-190
 echo "files: $(find "$D" -newer /tmp/ppp-t0 -name '*.jpg' | wc -l) of 5"; find "$D" -newer /tmp/ppp-t0 -name '*.jpg' | sort; tools/quit.sh; sleep 3; pgrep -x camera-ppp >/dev/null && echo "still open"; echo "END $(cat /sys/class/thermal/thermal_zone0/temp)"

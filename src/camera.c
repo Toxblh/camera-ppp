@@ -279,13 +279,20 @@ static void black_found(const Shot *s, float o[4])
 /* The frames without light come last. How far the level had moved before is seen by the scene itself: same exposure, same light. */
 static void black_fix(Shot *s)
 {
-	if (!s->nbk || !s->seen || s->n < 1) return; float o[4], *d = g_new(float, PATCHES * 4), lo = 9, hi = -9; black_found(s, o); const size_t w = s->m->eng->w, h = s->m->eng->h;
+	if (!s->nbk || !s->seen || s->n < 1) return; float o[4], *d = g_new(float, PATCHES * 4), lo = 9, hi = -9, dim = 9, bright = 0; black_found(s, o); const size_t w = s->m->eng->w, h = s->m->eng->h;
 	for (int f = 0; f < s->n; f++) {
-		int n = 0; for (int i = 0; i < PATCHES; i++) for (int k = 0; k < 4; k++) { float a = s->seen[f][i][k], b = s->seen[s->n - 1][i][k]; if (a > -1e5f && b > -1e5f && b < 60) d[n++] = a - b; }
-		const float moved = n < 200 ? 0 : CLAMP(middle(d, n), -4, 4); lo = MIN(lo, moved); hi = MAX(hi, moved); guint16 *q = (guint16 *) s->f[f];
+		/* A lamp that grows dimmer changes all by a factor, black by a sum: the bright patches tell the one, the dark ones the other. */
+		float moved = 0, light = 1;
+		for (int pass = 0; pass < 4; pass++) {
+			int n = 0; for (int i = 0; i < PATCHES; i++) for (int k = 0; k < 4; k++) { float a = s->seen[f][i][k], b = s->seen[s->n - 1][i][k]; if (a > -1e5f && b > 90) d[n++] = (a - moved) / b; }
+			light = n < 200 ? 1 : CLAMP(middle(d, n), .8f, 1.25f);
+			n = 0; for (int i = 0; i < PATCHES; i++) for (int k = 0; k < 4; k++) { float a = s->seen[f][i][k], b = s->seen[s->n - 1][i][k]; if (a > -1e5f && b > -1e5f && b < 60) d[n++] = a - light * b; }
+			moved = n < 200 ? 0 : CLAMP(middle(d, n), -4, 4);
+		}
+		dim = MIN(dim, light); bright = MAX(bright, light); lo = MIN(lo, moved); hi = MAX(hi, moved); guint16 *q = (guint16 *) s->f[f];
 		for (size_t y = 0; y < h; y++, q += w) { const float u = (((y >> 1) * 5 + f * 3) & 7) / 8.f + .0625f; const int a = floorf(o[(y & 1) * 2] + moved + u), b = floorf(o[(y & 1) * 2 + 1] + moved + u); if (a || b) for (size_t x = 0; x < w; x += 2) { int e = q[x], g = q[x + 1]; q[x] = e < 1023 ? CLAMP(e - a, 0, 1022) : e; q[x + 1] = g < 1023 ? CLAMP(g - b, 0, 1022) : g; } }
 	}
-	g_free(d); g_message("black level: R %+.2f G %+.2f %+.2f B %+.2f against the table, moved %+.2f..%+.2f", o[0], o[1], o[2], o[3], lo, hi);
+	g_free(d); g_message("black level: R %+.2f G %+.2f %+.2f B %+.2f against the table, moved %+.2f..%+.2f, light %.3f..%.3f", o[0], o[1], o[2], o[3], lo, hi, dim, bright);
 }
 /* The front sensor has a pattern of its own: every pixel is a little off, always the same way, 1.9 steps at full gain. That is as much
  * as the noise left after merging twenty frames, and no merging removes it from a still picture. Frames without light show the
