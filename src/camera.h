@@ -43,3 +43,4 @@ void ppp_camera_set_steadiness(PppCamera *c, int level);   /* video: 0 off, 1 st
 void ppp_camera_sum(PppCamera *c, const char *path, int n, int flat, int pedestal, int noflt, int dpf);
 gboolean ppp_camera_dump(PppCamera *c, const char *path, int n);          /* experiment: raw NV12 frames of the video pipeline */
 double ppp_camera_get_recorded(PppCamera *c);          /* seconds, or -1 */
+const char *ppp_camera_get_trouble(PppCamera *c);      /* why the film has to be stopped now, or NULL */

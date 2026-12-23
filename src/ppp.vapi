@@ -39,6 +39,7 @@ namespace Ppp {
 		public void stop_recording ([CCode (scope = "async")] owned Done done);
 		public void set_steadiness (int level);
 		public double get_recorded ();
+		public unowned string? get_trouble ();
 		public void shoot (string path, int orientation, Mode mode, bool keep_raw, [CCode (scope = "async")] owned Done done);
 	}
 }

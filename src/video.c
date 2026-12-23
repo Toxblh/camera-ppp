@@ -9,6 +9,7 @@
 #include "calib.h"
 #include "steady.h"
 #include <linux/rkisp1-config.h>
+#include <sys/statvfs.h>
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
 #include <gst/video/video.h>
@@ -29,7 +30,7 @@ struct Video {
 	/* camera path: x, y in canvas px, roll in radians; index is the frame number % HIST */
 	float bright[HIST]; /* the same for brightness: log of all that exposure, gain and lamps did to it since the start */
 	float path[HIST][3], soft[3]; gint64 stamp[HIST]; guint n; float rho; int level; float left_over; /* of the noise, for the film filter */
-	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; struct Encoder *enc; GThread *filmer, *film_thread;
+	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo; gboolean stopping; gint ending; GAsyncQueue *jobs; struct Encoder *enc; GThread *filmer, *film_thread;
 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
 	guint8 lin[256]; float linf[256];
 	gboolean pvalid; float blackgain;   /* the gain the ISP's black level was set for */
@@ -329,7 +330,7 @@ static void enc_drain(Encoder *e, GstAppSrc *src, int ms)
 		enc_queue_coded(e, b.index);
 	}
 }
-typedef struct { int buf; Warp w; float P[3], S[3], gain, left, glide; gint64 ts; gboolean last; } Job;
+typedef struct { int buf; Warp w; float P[3], S[3], gain, left, glide; gint64 ts; gboolean end, last; /* end: taken before the stop, nobody waits for a buffer behind it */ } Job;
 static gpointer film(gpointer p)
 {
 	PppCamera *c = p; Video *v = c->v; EGLDisplay d = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL); eglInitialize(d, NULL, NULL); eglBindAPI(EGL_OPENGL_ES_API);
@@ -348,7 +349,7 @@ static gpointer film(gpointer p)
 		gboolean ok = ready && o < NF && (ty[i] || (plane(d, v->b[i].fd, 0x20203852, c->m->sw, c->m->sh, c->stride, 0, &ty[i], &iy[i]) && plane(d, v->b[i].fd, 0x38385247, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &tuv[i], &iuv[i])));
 		GstClockTime base = gst_element_get_base_time(v->pipe), now = (GstClockTime) j->ts * 1000;
 		if (ok && base && now > base) {
-			const guint in[5] = { ty[i], tuv[i], old < 0 ? 0 : tg[old][0], old < 0 ? 0 : tg[old][1], trust }; float r3[3] = { 1 }, t3[3] = { 0 }, sn[9], lf[9]; lift(v, j->glide, lf); grain(c, j->gain, j->left, sn); const gboolean clean = sn[4] < CLEAN || g_async_queue_length(v->jobs) > 2; /* too warm to keep up: rather a noisy frame than none */ if (old >= 0) past(j->P, j->S, P0, S0, v->level > 0, r3, t3);
+			const guint in[5] = { ty[i], tuv[i], old < 0 ? 0 : tg[old][0], old < 0 ? 0 : tg[old][1], trust }; float r3[3] = { 1 }, t3[3] = { 0 }, sn[9], lf[9]; lift(v, j->glide, lf); grain(c, j->gain, j->left, sn); const gboolean clean = sn[4] < CLEAN || (!j->end && g_async_queue_length(v->jobs) > 2); /* too warm to keep up: rather a noisy frame than none */ if (old >= 0) past(j->P, j->S, P0, S0, v->level > 0, r3, t3);
 			for (int k = 1; k >= 0; k--) {
 				guint p = k ? cp : yp; glUseProgram(p); for (int q = 0; q < 5; q++) { glActiveTexture(GL_TEXTURE0 + q); glBindTexture(GL_TEXTURE_2D, k && q == 4 ? 0 : in[q]); } warp_uniforms(p, c, &j->w);
 				glUniform3fv(glGetUniformLocation(p, "mr"), 1, r3); glUniform3fv(glGetUniformLocation(p, "mt"), 1, t3); glUniform1f(glGetUniformLocation(p, "keep"), old < 0 || clean ? 0 : keep); glUniform1fv(glGetUniformLocation(p, "sn"), 9, sn); glUniform1f(glGetUniformLocation(p, "glide"), fabsf(j->glide) > .002f); glUniform1fv(glGetUniformLocation(p, "lift"), 9, lf);
@@ -371,8 +372,8 @@ static void feed(PppCamera *c)
 {
 	Video *v = c->v; int keep = v->stopping ? 0 : AHEAD;
 	while (v->nfifo > keep) {
-		int i = v->fifo[0]; memmove(v->fifo, v->fifo + 1, --v->nfifo * sizeof *v->fifo); guint n = v->b[i].n; Job *j = g_new0(Job, 1); float S[3]; j->buf = i; j->ts = v->stamp[n % HIST]; j->gain = c->gain; j->left = v->left_over;
-		if (g_async_queue_length(v->jobs) > 4) { v->lost++; give(c, i); g_free(j); continue; }
+		int i = v->fifo[0]; memmove(v->fifo, v->fifo + 1, --v->nfifo * sizeof *v->fifo); guint n = v->b[i].n; Job *j = g_new0(Job, 1); float S[3]; j->buf = i; j->ts = v->stamp[n % HIST]; j->gain = c->gain; j->left = v->left_over; j->end = v->stopping;
+		if (!v->stopping && g_async_queue_length(v->jobs) > 4) { v->lost++; give(c, i); g_free(j); continue; }
 		smooth(c, n, v->n > HIST - 4 ? v->n - (HIST - 4) : 0, v->n, S); warp(c, n, S, n < v->n, &j->w); memcpy(j->P, v->path[n % HIST], sizeof j->P); memcpy(j->S, S, sizeof S); j->glide = g_getenv("PPP_NO_GLIDE") ? 0 : glide(v, n); g_async_queue_push(v->jobs, j);
 	}
 	if (v->stopping) { Job *j = g_new0(Job, 1); j->last = TRUE; g_async_queue_push(v->jobs, j); v->stopping = FALSE; v->filmer = NULL; }
@@ -419,15 +420,30 @@ gboolean ppp_camera_dump(PppCamera *c, const char *path, int n)
 }
 
 /* ---- recording ---- */
+/* The microphone thumps when the codec wakes up for it (.15 of full scale, 60 ms in): the first tenth of a second stays out */
+static gint heard; /* sound flows; a file whose sound never came cannot be opened */
+static GstPadProbeReturn wake(GstPad *pad, GstPadProbeInfo *i, gpointer p) { GstClockTime *t = p, now = GST_BUFFER_PTS(GST_PAD_PROBE_INFO_BUFFER(i)); if (!*t) *t = now + 1; if (now < *t + 100 * GST_MSECOND) return GST_PAD_PROBE_DROP; g_atomic_int_set(&heard, 1); return GST_PAD_PROBE_REMOVE; }
+#define ROOM (100ull << 20)    /* disk that a film leaves free: with less the phone itself gets into trouble */
+static gboolean disk(const char *path) { g_autofree char *d = g_path_get_dirname(path); struct statvfs s; return statvfs(d, &s) || (guint64) s.f_bavail * s.f_frsize > ROOM; }
+/* Why the film has to be stopped now, or NULL. What went wrong stays on the bus, for finish() */
+const char *ppp_camera_get_trouble(PppCamera *c)
+{
+	Video *v = c->v; if (ppp_camera_get_recorded(c) < 0) return NULL; if (!disk(v->file)) return "Место кончается: запись остановлена";
+	GstBus *b = gst_element_get_bus(v->pipe); GstMessage *m = gst_bus_pop_filtered(b, GST_MESSAGE_ERROR); if (m) gst_bus_post(b, m); gst_object_unref(b); return m ? "Запись прервалась" : NULL;
+}
+/* the last film may still be drawing what it had seen when it was stopped */
+static void settle(PppCamera *c) { while (c->v && g_atomic_int_get(&c->v->ending)) g_usleep(5000); }
 gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **error)
 {
-	Video *v = c->v; if (!v || v->pipe) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "Запись уже идёт"); return FALSE; } if (!gst_init_check(NULL, NULL, error)) return FALSE;
+	Video *v = c->v; settle(c); if (!v || v->pipe) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "Запись уже идёт"); return FALSE; } if (!disk(path)) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "Нет места для записи"); return FALSE; } if (!gst_init_check(NULL, NULL, error)) return FALSE;
 	Encoder *enc = enc_new(BITRATE); if (!enc) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Аппаратный кодер H.264 недоступен"); return FALSE; }
 	/* EXIF orientation -> container rotation */
 	const char *turn = orient == 6 ? "rotate-90" : orient == 3 ? "rotate-180" : orient == 8 ? "rotate-270" : "rotate-0";
+	/* the file is a film from its first second on, whatever happens to the phone; at the end the parts become one, as if they had never been */
 	g_autofree char *d = g_strdup("appsrc name=v is-live=true do-timestamp=false format=time caps=\"video/x-h264,stream-format=byte-stream,alignment=au,width=1920,height=1080,framerate=30/1\" ! h264parse ! queue max-size-time=4000000000 max-size-bytes=0 ! mux. "
-		"pulsesrc do-timestamp=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000 ! queue ! fdkaacenc bitrate=128000 ! aacparse ! queue max-size-time=4000000000 ! mux. mp4mux name=mux ! filesink name=out async=false");
+		"pulsesrc name=mic do-timestamp=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000 ! queue ! fdkaacenc bitrate=128000 ! aacparse ! queue max-size-time=4000000000 ! mux. mp4mux name=mux fragment-duration=1000 fragment-mode=first-moov-then-finalise ! filesink name=out async=false");
 	GstElement *p = gst_parse_launch(d, error); if (!p) { enc_free(enc); return FALSE; } if (error && *error) { enc_free(enc); gst_object_unref(p); return FALSE; } GstElement *o = gst_bin_get_by_name(GST_BIN(p), "out"); g_object_set(o, "location", path, NULL); gst_object_unref(o);
+	g_atomic_int_set(&heard, 0); GstElement *mic = gst_bin_get_by_name(GST_BIN(p), "mic"); GstPad *pad = gst_element_get_static_pad(mic, "src"); gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, wake, g_new0(GstClockTime, 1), g_free); gst_object_unref(pad); gst_object_unref(mic);
 	/* picture and sound against one clock that never starts from zero */
 	GstClock *sys = gst_system_clock_obtain(); gst_pipeline_use_clock(GST_PIPELINE(p), sys); gst_object_unref(sys);
 	if (gst_element_set_state(p, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) { enc_free(enc); gst_element_set_state(p, GST_STATE_NULL); gst_object_unref(p); g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Кодер видео не запустился"); return FALSE; }
@@ -435,27 +451,28 @@ gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **
 	/* the held viewfinder buffers go back now; from here on the film thread returns them */
 	for (int i = 0; i < v->nheld; i++) give(c, v->held[i]); v->nheld = 0; if (!v->jobs) v->jobs = g_async_queue_new(); v->enc = enc; v->filmer = g_thread_new("film", film, c); v->film_thread = v->filmer; g_mutex_unlock(&c->lock); return TRUE;
 }
-typedef struct { GThread *film; GstElement *pipe, *src; char *path, *error; PppDone done; gpointer data; double secs; int frames; } End;
+typedef struct { PppCamera *c; GstElement *pipe, *src; char *path, *error; PppDone done; gpointer data; double secs; int frames; } End;
 static gboolean ended(gpointer p) { End *e = p; if (e->done) e->done(e->path, e->error, e->secs, e->frames, e->data); g_free(e->path); g_free(e->error); g_free(e); return G_SOURCE_REMOVE; }
 static gpointer finish(gpointer p)
 {
-	End *e = p; if (e->film) g_thread_join(e->film); gst_app_src_end_of_stream(GST_APP_SRC(e->src)); gst_element_send_event(e->pipe, gst_event_new_eos());
+	/* sound ends now, the picture once the frames that looked into the future are drawn: a quarter of a second */
+	End *e = p; PppCamera *c = e->c; Video *v = c->v; for (int i = 0; i < 100 && !g_atomic_int_get(&heard); i++) g_usleep(10000);
+	GstElement *mic = gst_bin_get_by_name(GST_BIN(e->pipe), "mic"); gst_element_send_event(mic, gst_event_new_eos()); gst_object_unref(mic);
+	g_thread_join(v->film_thread); g_mutex_lock(&c->lock); v->film_thread = NULL; v->pipe = v->src = NULL; v->level = c->steadiness; e->frames = v->frames; g_message("video: %.1f s, %d frames, %" G_GUINT64_FORMAT " dropped", e->secs, e->frames, v->lost); g_mutex_unlock(&c->lock);
+	g_atomic_int_set(&v->ending, 0); /* from here on the camera may go or film again */ gst_app_src_end_of_stream(GST_APP_SRC(e->src)); gst_element_send_event(e->pipe, gst_event_new_eos());
 	GstBus *bus = gst_element_get_bus(e->pipe); GstMessage *m = gst_bus_timed_pop_filtered(bus, 8 * GST_SECOND, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
 	if (!m) e->error = g_strdup("Видео не удалось завершить"); else if (GST_MESSAGE_TYPE(m) == GST_MESSAGE_ERROR) { GError *x = NULL; char *dbg = NULL; gst_message_parse_error(m, &x, &dbg); g_message("recording: %s: %s", x->message, dbg); g_free(dbg); e->error = g_strdup_printf("Запись прервалась: %s", x->message); g_error_free(x); }
 	if (m) gst_message_unref(m); gst_object_unref(bus); gst_element_set_state(e->pipe, GST_STATE_NULL); gst_object_unref(e->src); gst_object_unref(e->pipe); g_idle_add(ended, e); return NULL;
 }
 void ppp_camera_stop_recording(PppCamera *c, PppDone done, gpointer data)
 {
-	Video *v = c->v; End *e = g_new0(End, 1); e->done = done; e->data = data; if (!v || !v->pipe) { e->error = g_strdup("Запись не идёт"); g_idle_add(ended, e); return; }
-	g_mutex_lock(&c->lock); e->film = v->film_thread; v->film_thread = NULL; e->pipe = v->pipe; e->src = v->src; e->path = v->file; e->secs = (g_get_monotonic_time() - v->rec0) / 1e6; v->file = NULL; v->stopping = TRUE;
+	Video *v = c->v; End *e = g_new0(End, 1); e->done = done; e->data = data; if (!v || !v->pipe || g_atomic_int_get(&v->ending)) { e->error = g_strdup("Запись не идёт"); g_idle_add(ended, e); return; }
+	g_mutex_lock(&c->lock); e->c = c; e->pipe = v->pipe; e->src = v->src; e->path = v->file; e->secs = (g_get_monotonic_time() - v->rec0) / 1e6; v->file = NULL; v->stopping = TRUE; g_atomic_int_set(&v->ending, 1);
 	if (g_atomic_int_get(&c->quit) || c->failure) feed(c); /* the camera thread is gone: flush here */
-	g_mutex_unlock(&c->lock);
-	/* the film thread still needs pipeline and source: join it here, it has less than half a second to go */
-	g_thread_join(e->film); e->film = NULL; g_mutex_lock(&c->lock); v->pipe = v->src = NULL; e->frames = v->frames; guint64 lost = v->lost; g_mutex_unlock(&c->lock);
-	g_message("video: %.1f s, %d frames, %" G_GUINT64_FORMAT " dropped", e->secs, e->frames, lost); g_thread_unref(g_thread_new("finish", finish, e));
+	g_mutex_unlock(&c->lock); g_thread_unref(g_thread_new("finish", finish, e));
 }
 void ppp_camera_set_steadiness(PppCamera *c, int level) { g_mutex_lock(&c->lock); c->steadiness = CLAMP(level, 0, 2); if (c->v && !c->v->pipe) c->v->level = c->steadiness; g_mutex_unlock(&c->lock); }
-double ppp_camera_get_recorded(PppCamera *c) { return c->v && c->v->pipe ? (g_get_monotonic_time() - c->v->rec0) / 1e6 : -1; }
+double ppp_camera_get_recorded(PppCamera *c) { return c->v && c->v->pipe && !g_atomic_int_get(&c->v->ending) ? (g_get_monotonic_time() - c->v->rec0) / 1e6 : -1; }
 
 /* ---- preview: the same window that is filmed ---- */
 static const char *VFS = "#version 300 es\nprecision highp float;in vec2 p;out vec4 o;uniform sampler2D ty,tuv;uniform mat3x2 map;" WARP_GLSL
@@ -482,7 +499,7 @@ void ppp_video_release_gl(PppCamera *c)
 }
 void ppp_video_free(PppCamera *c)
 {
-	Video *v = c->v; if (!v) return; if (v->pipe) ppp_camera_stop_recording(c, NULL, NULL);
+	Video *v = c->v; if (!v) return; if (ppp_camera_get_recorded(c) >= 0) ppp_camera_stop_recording(c, NULL, NULL); g_mutex_lock(&c->lock); if (v->stopping) feed(c); g_mutex_unlock(&c->lock); settle(c);
 	int t = CAPTURE; ioctl(c->vfd, VIDIOC_STREAMOFF, &t); t = META; if (c->pfd >= 0) ioctl(c->pfd, VIDIOC_STREAMOFF, &t);
 	for (int i = 0; i < NB; i++) if (v->b[i].map) { munmap(v->b[i].map, v->b[i].len); close(v->b[i].fd); } for (int i = 0; i < NP; i++) if (v->par[i]) munmap(v->par[i], v->plen); for (int i = 0; i < 4; i++) g_free(v->lum[i / 2][i % 2]); if (v->jobs) g_async_queue_unref(v->jobs); g_free(v); c->v = NULL;
 }
