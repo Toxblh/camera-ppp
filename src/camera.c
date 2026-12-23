@@ -524,11 +524,14 @@ static void submit(Shot *s)
 {
 	static GThreadPool *pool; static gsize once; if (g_once_init_enter(&once)) { pool = g_thread_pool_new(work, NULL, 1, TRUE, NULL); g_once_init_leave(&once, 1); } g_thread_pool_push(pool, s, NULL);
 }
+typedef struct { char *path; PppDrafted fn; gpointer data; } Told;
+static gboolean draft_done(gpointer p) { Told *t = p; t->fn(t->path, t->data); g_free(t->path); g_free(t); return G_SOURCE_REMOVE; }
 /* The burst, its short frames and the draft may come on three threads: whoever is last hands the shot over. So the frames stay whole
  * while the draft is made of them, and a draft is never later than the photo. A shot that was broken off leaves nothing. */
 static void part_done(Shot *s)
 {
-	if (!g_atomic_int_dec_and_test(&s->parts)) return; if (!s->error) { submit(s); return; }
+	if (!g_atomic_int_dec_and_test(&s->parts)) return;
+	if (!s->error) { if (s->drafted && s->tell) { Told *t = g_new(Told, 1); *t = (Told) { g_strdup(s->path), s->tell, s->tell_data }; g_idle_add(draft_done, t); } submit(s); return; }
 	for (int i = 0; i < s->n + s->nshort; i++) g_free(s->f[i]); g_free(s->seen); g_free(s->pat); if (s->drafted) unlink(s->path); g_idle_add(finished, s);
 }
 /* The burst is there; now a few frames of less light for what is burnt out in it. Less gain first, that holds more light a
@@ -574,21 +577,19 @@ static guint8 *rough(const Shot *s, const guint8 *frame, const float *over, int 
 /* The draft: a quarter of the width, more than the screen shows. Below the camera, the viewfinder and the copying in rank, above the
  * development of other photos, which only takes what nobody wants. */
 #define DRAFT_STEP 4
-typedef struct { Shot *s; float over[4]; gboolean moved; PppDrafted fn; gpointer data; char *path; } Draft;
-static gboolean draft_done(gpointer p) { Draft *d = p; d->fn(d->path, d->data); g_free(d->path); g_free(d); return G_SOURCE_REMOVE; }
+typedef struct { Shot *s; float over[4]; gboolean moved; } Draft;
 static gpointer draft_run(gpointer p)
 {
 	Draft *d = p; Shot *s = d->s; const gint64 t = g_get_monotonic_time(); setpriority(PRIO_PROCESS, 0, 10); /* on Linux: of this thread */
 	int w, h; unsigned long n; guint8 *rgb = rough(s, s->f[0], d->moved ? d->over : NULL, DRAFT_STEP, &w, &h), *out = pack_jpeg(s, rgb, 3, (size_t) w * 3, w, h, 85, TRUE, &n); g_free(rgb);
 	s->drafted = put_file(s, out, n); free(out); g_message("draft: %dx%d, %.0f ms, %s %.0f ms after the shutter", w, h, (g_get_monotonic_time() - t) / 1e3, s->drafted ? "saved" : "NOT saved", (g_get_monotonic_time() - s->t0) / 1e3);
-	if (s->drafted && d->fn) { d->path = g_strdup(s->path); g_idle_add(draft_done, d); } else g_free(d);
-	part_done(s); return NULL;
+	g_free(d); part_done(s); return NULL;
 }
 /* the first frame of a shot is there: a small picture for the window at once, the draft on a thread of its own */
 static void first_look(PppCamera *c, Shot *s, const float *over)
 {
 	if (c->quick) { int w, h; guint8 *o = rough(s, s->f[0], over, 16, &w, &h); Quick *z = g_new(Quick, 1); *z = (Quick) { g_bytes_new_take(o, w * h * 3), w, h, s->orient, c->quick, c->quick_data }; g_idle_add(quick_done, z); }
-	Draft *d = g_new0(Draft, 1); *d = (Draft) { .s = s, .moved = over != NULL, .fn = c->drafted, .data = c->drafted_data }; if (over) memcpy(d->over, over, sizeof d->over);
+	Draft *d = g_new0(Draft, 1); *d = (Draft) { .s = s, .moved = over != NULL }; s->tell = c->drafted; s->tell_data = c->drafted_data; if (over) memcpy(d->over, over, sizeof d->over);
 	g_atomic_int_inc(&s->parts); g_thread_unref(g_thread_new("draft", draft_run, d));
 }
 void ppp_camera_set_quick(PppCamera *c, PppQuick fn, gpointer data) { c->quick = fn; c->quick_data = data; }

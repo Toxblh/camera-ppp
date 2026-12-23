@@ -12,6 +12,7 @@ typedef void (*PppQuick)(GBytes *rgb, int w, int h, int orientation, gpointer da
 /* A little later a draft of the photo lies at its final path, for the gallery; the finished photo replaces it. Until then this stands
  * in its EXIF ImageDescription. If the finished one fails the draft stays, without the mark; deleted by the user, nothing comes after it. */
 #define PPP_DRAFT "Camera-PPP: draft"
+/* called once the frames are all taken too: whoever opens the draft hides the camera, and that breaks a burst off */
 typedef void (*PppDrafted)(const char *path, gpointer data);
 
 PppCamera *ppp_camera_new(gboolean front, gboolean video, GError **error);
