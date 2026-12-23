@@ -920,21 +920,25 @@ static int cmpf(const void *a, const void *b) { float x = *(const float *) a, y 
 #define DS 8
 /* log2 of the light that shows as L* */
 static float light_of(float L) { return flog2(powf((L + 16) / 116, 3)); }
-/* The curve measured on lamp-lit rooms lifts the middle and rolls off everything over the 97th percentile. That is right while
- * little lies above it. Where windows or street lamps reach stops higher it left them white and the rest pale. For such scenes
- * the second curve, read off a Pixel's photo of the same yard at night (tools/tone.py): the middle 15 L* darker, the top third of
- * the scale kept for the lights, as many stops as they need. */
-static void tone_for(Job *j)
+/* Two curves, light (stops from the 97th percentile) to L*. Where windows or street lamps reach stops over the rest: read off a Pixel's
+ * photo of the same yard at night, the middle dark, the top third of the scale kept for the lights, as many stops as they need. In plain
+ * rooms nothing needs that reserve: whites are white there, and the last two stops, where most of a room lies, are not squeezed together.
+ * dark: where the darkest half percent of the picture lies. Stray light and lifted noise left it grey; half of it is taken off as light,
+ * and no more than a little: a scene may have nothing black in it, or a whole room in the shade before a bright window. */
+static void tone_for(Job *j, float dark)
 {
-	static const float at[][2] = { { -5.1f, 5 }, { -4.4f, 11 }, { -3.6f, 20 }, { -2.9f, 28 }, { -2.1f, 38 }, { -1.4f, 50 }, { -.6f, 61 }, { .1f, 69 } }; enum { K = sizeof at / sizeof *at };
-	const float w = CLAMP((j->head - .9f) / 1.6f, 0.f, 1.f), top = MAX(j->head, 1.f);
-	for (int i = 0; i <= 160; i++) {
-		float x = i * .1f - 12, L, o = CAL_TONE[i], h; int k = 0;
-		if (x <= at[0][0]) h = light_of(at[0][1]) + (x - at[0][0]);
-		else if (x >= at[K-1][0]) { L = at[K-1][1] + 28 * (1 - powf(1 - MIN((x - at[K-1][0]) / (top - at[K-1][0]), 1.f), 1.3f)); h = light_of(L); }
-		else { while (x > at[k+1][0]) k++; h = light_of(at[k][1] + (at[k+1][1] - at[k][1]) * (x - at[k][0]) / (at[k+1][0] - at[k][0])); }
-		j->tone[i] = o + w * (h - o);
+	static const float at[][3] = { { -5.1f, 5, 4.5f }, { -4.4f, 11, 10 }, { -3.6f, 20, 19 }, { -2.9f, 28, 30 }, { -2.1f, 38, 46 }, { -1.4f, 50, 60.5f }, { -.6f, 61, 75.5f }, { .1f, 69, 85 } }; enum { K = sizeof at / sizeof *at };
+	const float w = CLAMP((j->head - .9f) / 1.6f, 0.f, 1.f), top = MAX(j->head, 1.f); float y[161], l[K];
+	for (int k = 0; k < K; k++) l[k] = at[k][2] + w * (at[k][1] - at[k][2]);
+	for (int i = 0, k = 0; i <= 160; i++) {
+		const float x = i * .1f - 12;
+		if (x <= at[0][0]) y[i] = light_of(l[0]) + (x - at[0][0]);
+		else if (x >= at[K-1][0]) y[i] = light_of(l[K-1] + (97 - l[K-1]) * (1 - powf(1 - MIN((x - at[K-1][0]) / (top - at[K-1][0]), 1.f), 1.3f)));
+		else { while (x > at[k+1][0]) k++; y[i] = light_of(l[k] + (l[k+1] - l[k]) * (x - at[k][0]) / (at[k+1][0] - at[k][0])); }
+		y[i] = fexp2(y[i]);
 	}
+	const float veil = MIN(.5f * y[(int) CLAMP((dark + 12) * 10, 0.f, 160.f)], .004f);
+	for (int i = 0; i <= 160; i++) j->tone[i] = flog2(MAX(y[i] - veil * (1 - y[i]), y[i] * .1f));
 }
 #ifndef GRAIN_K
 #define GRAIN_K 7.f
@@ -965,12 +969,13 @@ static int analyse(Job *j)
 		if (!j->ab[k]) { free(Y); return -1; }
 	}
 	/* how far the lights go: the 99.9th percentile, in stops over white */
-	{ unsigned over[60] = { 0 }, c = 0; for (size_t i = 0; i < n; i++) if (L[i] > 0) over[MIN((int) (L[i] * 10), 59)]++; int k = 59; while (k > 0 && (c += over[k]) < n / 1000) k--; j->head = k * .1f; tone_for(j); }
+	{ unsigned over[60] = { 0 }, c = 0; for (size_t i = 0; i < n; i++) if (L[i] > 0) over[MIN((int) (L[i] * 10), 59)]++; int k = 59; while (k > 0 && (c += over[k]) < n / 1000) k--; j->head = k * .1f; }
 	/* Gain map of the HDR rendition: lights may shine up to 2.6 stops brighter than the photo shows them, white paper stays. */
 	j->gain_max = CLAMP(j->head, 0.f, 2.6f); if (j->gain_max > .4f && !j->fine && (j->gain = malloc(n)))
 		for (size_t i = 0; i < n; i++) { float x = CLAMP((L[i] + .4f) / (j->head + .4f), 0.f, 1.f); j->gain[i] = 255 * x * x * (3 - 2 * x) + .5f; }
 	tone_guide(L, w, h, 90 / DS, .35f, j->ab[0], j->ab[1], Y);
 	tone_guide(L, w, h, 24 / DS, .08f, j->ab[2], j->ab[3], Y);
+	{ unsigned in[160] = { 0 }, c = 0; for (size_t i = 0; i < n; i++) in[(int) CLAMP((j->ab[0][i] * L[i] + j->ab[1][i] + 12) * 10, 0.f, 159.f)]++; int k = 0; while (k < 159 && (c += in[k]) < n / 200) k++; tone_for(j, k * .1f - 12); }
 	free(Y); return 0;
 }
 /* The colour of the surroundings, some 50 pixels wide: red and blue over the light, as a share of it. Where few frames took part the noise is
@@ -1238,8 +1243,8 @@ static void finish_strip(int s, void *p)
 		const float *restrict c0 = C[0] + d + FM, *restrict c1 = C[1] + d + FM, *restrict c2 = C[2] + d + FM;
 		for (int x = 0; x < m; x++) {
 			float v = xx[x], k = nl[x] / v, r = v + c0[x], g = v + c1[x], b = v + c2[x]; r = (r > 0 ? r : 0) * k; g = (g > 0 ? g : 0) * k; b = (b > 0 ? b : 0) * k;
-			/* roll clipped colours towards white; rational curves stand in for 1-exp */
-			float mx = r > g ? r : g; mx = mx > b ? mx : b; float ov = mx - .75f; ov = ov > 0 ? ov : 0; float tg = .75f + .25f * ov / (ov + .25f) + 0, q = ov > 0 ? tg / (mx + 1e-6f) : 1.f, wh = ov * ov / (ov * ov + 2.2f); tg = ov > 0 ? tg : 0;
+			/* roll clipped colours towards white; the first reaches white soon enough for paper to be white */
+			float mx = r > g ? r : g; mx = mx > b ? mx : b; float ov = mx - .75f; ov = ov > 0 ? ov : 0; float tg = .75f + .25f * ov / sqrtf(ov * ov + .0625f), q = ov > 0 ? tg / (mx + 1e-6f) : 1.f, wh = ov * ov / (ov * ov + 2.2f); tg = ov > 0 ? tg : 0;
 			rr[x] = r * q * (1 - wh) + tg * wh; gg[x] = g * q * (1 - wh) + tg * wh; bb[x] = b * q * (1 - wh) + tg * wh;
 		}
 		for (int x = 0; x < m; x++) { rr[x] = sqrtf(rr[x]) * 4095.f + .5f; gg[x] = sqrtf(gg[x]) * 4095.f + .5f; bb[x] = sqrtf(bb[x]) * 4095.f + .5f; } /* index by square root: fine steps in the shadows */
