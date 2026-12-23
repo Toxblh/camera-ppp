@@ -187,11 +187,11 @@ static void follow(PppCamera *c)
 }
 
 /* White balance glides. What is measured wanders with what stands in the frame, by some hundredths, more on a coloured thing; the light
- * itself seldom changes. So a small difference is made up over many seconds, a large one that lasts in two or so, in steps nobody sees. */
+ * itself seldom changes. So a small difference is made up over many seconds, a large one that lasts in some five, in steps nobody sees. */
 static void whiten(PppCamera *c)
 {
 	Video *v = c->v; if (v->trg <= 0) return; const float r = logf(v->trg / c->rg), b = logf(v->tbg / c->bg), d = hypotf(r, b), k = (.004f + .036f * CLAMP((d - .05f) / .05f, 0.f, 1.f)) * (v->filmer ? 1 : 3);
-	const gboolean black = fabsf(c->gain / MAX(v->blackgain, .1f) - 1) > .1f; if (d * k < .0002f && !black) return; c->rg *= expf(k * r); c->bg *= expf(k * b); params(c, FALSE);
+	const gboolean black = fabsf(c->gain / MAX(v->blackgain, .1f) - 1) > .1f; if (d < .01f && !black) return; c->rg *= expf(k * r); c->bg *= expf(k * b); params(c, FALSE);
 }
 static void measure(PppCamera *c, const guint8 *y, int stride)
 {
