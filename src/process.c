@@ -1347,10 +1347,12 @@ static int develop(uint8_t **frames, int n, const PppShot *shot, uint8_t *rgb, P
 	par(n, prep, j);
 	if (j->failed) goto done;
 	double best = -1; for (int i = 0; i < n; i++) { double z, s = sharpness(j, &j->pyr[i], &z);
-		s = MAX(s - z, 0) + .03 * z; /* the share in reserve: where only noise is left, all frames count alike */ j->sharp[i] = s; if (s > best) { best = s; j->ref = i; } }
+		s = MAX(s - z, 0) + .03 * z; /* the share in reserve: where only noise is left, all frames count alike */ j->sharp[i] = s; best = MAX(best, s); }
+	/* The sharpest leads; of those that are as sharp but for a few percent, which is chance, the first: it is the nearest to the tap. */
+	while (j->sharp[j->ref] < .96 * best) j->ref++;
 	float rg = shot->wb_r, bg = shot->wb_b; if (rg <= 0 || bg <= 0) estimate_light(frames[j->ref], W * (1+j->wide), 1+j->wide, &rg, &bg);
 	lens_for(warmth(rg, bg)); color(rg, bg, j->m, j->wb);
-	/* frames smeared by hand shake count less, the sharpest one leads */
+	/* frames smeared by hand shake count less */
 	for (int i = 0; i < n; i++) { float q = j->sharp[i] / MAX(best, 1); j->sharp[i] = i == j->ref ? 1 : MAX(q * q * q, .02f); }
 	par(n, align, j);
 	if (j->failed) goto done;
