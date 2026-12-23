@@ -999,10 +999,11 @@ static void local_noise(const Job *j, int y, int x0, int step, int n, float *res
 {
 	if (!t_uneven) { for (int i = 0; i < n; i++) o[i] = 1; return; }
 	float fy = CLAMP((y + .5f) / BLK - .5f, 0.f, BY - 1.001f); int iy = fy; fy -= iy;
-	const float *a = j->power[iy], *b = j->power[iy+1], k = 1 / MAX(j->spread, 1e-6f);
+	const float *a = j->power[iy], *b = j->power[iy+1], k = 1 / MAX(j->spread, 1e-6f); float r[BX];
+	for (int x = 0; x < BX; x++) r[x] = (a[x] + (b[x] - a[x]) * fy) * k;   /* the rows first: a pixel then takes two values, not four */
 	for (int i = 0; i < n; i++) {
-		float fx = CLAMP((x0 + i * step + .5f) / BLK - .5f, 0.f, BX - 1.001f); int ix = fx; fx -= ix;
-		float u = a[ix] + (a[ix+1] - a[ix]) * fx, v = b[ix] + (b[ix+1] - b[ix]) * fx; o[i] = CLAMP((u + (v - u) * fy) * k, 1.f, 30.f);
+		float fx = CLAMP((x0 + i * step + .5f) / BLK - .5f, 0.f, BX - 1.001f); int ix = fx;
+		o[i] = CLAMP(r[ix] + (r[ix+1] - r[ix]) * (fx - ix), 1.f, 30.f);
 	}
 }
 static void chroma(const Job *j, int a0, int b0, float *C[3], const float *X, int w, int h,
