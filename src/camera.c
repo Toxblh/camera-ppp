@@ -135,7 +135,7 @@ static void movement(PppCamera *c, const Buf *b, double ms)
 	for (int i = 0; i < 256; i++) k[i] = col[i] >> 2;
 	/* touch /tmp/ppp-rows to record row brightness of every frame (tools/flicker.py) */
 	static int probe = -2; if (probe == -2) probe = open("/tmp/ppp-rows", O_WRONLY | O_APPEND); if (probe >= 0) { float head[4] = { c->us, c->gain, c->settle, c->level / MAX(b->mean, .1f) }; gint64 at = c->last; if (write(probe, &at, 8) < 0 || write(probe, head, sizeof head) < 0 || write(probe, r, sizeof r) < 0) probe = -1; }
-	if (c->pvalid && !c->settle && ms > 5 && ms < 200) { int p, q; float dx = ppp_slide(c->pcol, k, 256, 20, &p), dy = ppp_slide(c->prow, r, 192, 20, &q); if (!p) dx = 0; if (!q) dy = 0; float v = hypotf(dx, dy) * 8 / ms; c->px += dx * 8; c->py += dy * 8; if (c->tapped) { c->roix = CLAMP(c->roix + dx * 8 / c->w, .05f, .95f); c->roiy = CLAMP(c->roiy + dy * 8 / c->h, .05f, .95f); } /* the chosen spot rides along with the picture */ c->step = hypotf(dx, dy) * 8; if (p || q) c->speed += (v > c->speed ? .5f : .12f) * (v - c->speed); }
+	if (c->pvalid && !c->settle && ms > 5 && ms < 200) { int p, q; float dx = ppp_slide(c->pcol, k, 256, 20, &p), dy = ppp_slide(c->prow, r, 192, 20, &q); if (!p) dx = 0; if (!q) dy = 0; float v = hypotf(dx, dy) * 8 / ms; c->px += dx * 8; c->py += dy * 8; if (!p && !q) c->lost++; if (c->tapped) { c->roix = CLAMP(c->roix + dx * 8 / c->w, .05f, .95f); c->roiy = CLAMP(c->roiy + dy * 8 / c->h, .05f, .95f); } /* the chosen spot rides along with the picture */ c->step = hypotf(dx, dy) * 8; if (p || q) c->speed += (v > c->speed ? .5f : .12f) * (v - c->speed); }
 	/* smoothed path for the zoomed viewfinder */
 	c->sx += .06f * (c->px - c->sx); c->sy += .06f * (c->py - c->sy);
 	memcpy(c->prow, r, sizeof r); memcpy(c->pcol, k, sizeof k); c->pvalid = !c->settle;
@@ -245,8 +245,9 @@ static void focus_step(PppCamera *c, const Buf *b)
 
 static void focus(PppCamera *c, const Buf *b)
 {
-	int was = c->fpos; if (c->fstate == PPP_FOCUS_SEEKING && c->flast != PPP_FOCUS_SEEKING) { if (!c->fstart) c->fstart = g_get_monotonic_time(); if (!c->sweep) c->ffrom = c->fpos; c->fmoves = 0; }
-	c->flast = c->fstate; focus_step(c, b); if (c->fpos != was) { if (c->flast != PPP_FOCUS_SEEKING) { c->ffrom = was; c->fmoves = 0; if (!c->fstart) c->fstart = g_get_monotonic_time(); } c->fmoves++; }
+	int was = c->fpos; if (c->fstate == PPP_FOCUS_SEEKING && c->flast != PPP_FOCUS_SEEKING) { c->fstart = g_get_monotonic_time(); if (!c->sweep) c->ffrom = c->fpos; c->fmoves = 0; }
+	c->flast = c->fstate; focus_step(c, b); if (c->fpos != was) { if (c->flast != PPP_FOCUS_SEEKING) { c->ffrom = was; c->fmoves = 0; } c->fmoves++; }
+	if (c->fstate == PPP_FOCUS_LOCKED && (c->flast == PPP_FOCUS_SEEKING || (!c->fwait && c->pdconf > .5f && fabsf(c->pd) < .3f))) { c->lockx = c->px; c->locky = c->py; c->lost = 0; c->locked_at = c->last; }
 	if (c->fstate != PPP_FOCUS_SEEKING && c->flast == PPP_FOCUS_SEEKING) { g_message("focus: %d -> %d in %.0f ms, %d moves, phase %+.2f (%.2f), %s", c->ffrom, c->fpos, (g_get_monotonic_time() - c->fstart) / 1e3, c->fmoves, c->pd, c->pdconf, c->fstate == PPP_FOCUS_LOCKED ? "locked" : "not found"); c->fstart = 0; c->flast = c->fstate; }
 }
 
@@ -652,12 +653,14 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 	}
 	if (mode != PPP_MODE_PHOTO) { /* night: more light, still short enough for hands; tripod: low gain, long times */
 		c->saved_us = c->tus; c->saved_gain = c->tgain; float ev = MAX(c->tus * c->tgain, MIN(c->tev, 1920000)), us, gain; /* the viewfinder may be at its limit: tev is what the scene asks for */
-		if (mode == PPP_MODE_TRIPOD) { us = CLAMP(ev / 1.5f, 40.f, 200000.f); s->target = 16; } else { /* about 2.5 px of smear: 120 ms when propped up, 30 ms in a shaky hand */ us = CLAMP(ev / 4, 40.f, CLAMP(2500 / MAX(c->speed, .001f), 30000, face ? 66000 : 120000)); s->target = ev / us > 7 ? 20 : 14; }
+		if (mode == PPP_MODE_TRIPOD) { us = CLAMP(ev / 1.5f, 40.f, 200000.f); s->target = 16; } else { /* about 2.5 px of smear: 120 ms when propped up, 30 ms in a hand, 10 when it follows somebody, as long as the gain suffices */ us = CLAMP(ev / 4, 40.f, CLAMP(2500 / MAX(c->speed, .001f), CLAMP(ceilf(ev / 160000) * 10000, 10000, 30000), face ? 66000 : 120000)); s->target = ev / us > 7 ? 20 : 14; }
 		if (us > 10000) us = floorf(us / 10000) * 10000; /* whole flickers of a lamp */
 		gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); if (c->m->front) { s->deep = TRUE; s->nblack = NBLACK_FRONT; s->push = MAX(gain / DEEP_GAIN, 1); gain = MIN(gain, DEEP_GAIN); } s->fixed = TRUE; c->want = s; c->wskip = 2;
-		g_message("long shot: %.0f us x%.2f, the viewfinder has %.0f us x%.2f and wants %.0f, burnt out %.2f %%", us, gain, c->tus, c->tgain, c->tev, c->burnt * 100);
+		g_message("long shot: %.0f us x%.2f, the viewfinder has %.0f us x%.2f and wants %.0f, burnt out %.2f %%, hand %.2f px/ms, focus found %.1f s and %.0f px ago", us, gain, c->tus, c->tgain, c->tev, c->burnt * 100, c->speed, (c->last - c->locked_at) / 1e6, hypotf(c->px - c->lockx, c->py - c->locky));
 		/* in the dark the phase says little: go through the distances once, by contrast, before the light is changed */
-		if (c->lfd >= 0 && c->fstate != PPP_FOCUS_LOCKED && c->tev > 150000) { s->then_us = us; s->then_gain = gain; if (!c->sweep) { c->ffrom = c->fpos; c->sweep = 1; c->fiter = 0; c->fstate = PPP_FOCUS_SEEKING; ppp_lens(c, 150); c->fwait = 3; } } else ppp_expose(c, us, gain); /* the first frame after a change may still have the old gain: noisier, it passed for the sharpest and pushed the others out */ g_mutex_unlock(&c->lock); return;
+		/* focus found for another view is no focus: the phone has turned away since, or it was long ago */
+		const gboolean stale = c->fstate != PPP_FOCUS_LOCKED || hypotf(c->px - c->lockx, c->py - c->locky) > 400 || c->lost > 3 || c->last - c->locked_at > 20 * G_USEC_PER_SEC;
+		if (c->lfd >= 0 && stale && c->tev > 150000) { s->then_us = us; s->then_gain = gain; if (!c->sweep) { c->ffrom = c->fpos; c->sweep = 1; c->fiter = 0; c->fstate = PPP_FOCUS_SEEKING; ppp_lens(c, 150); c->fwait = 3; } } else ppp_expose(c, us, gain); /* the first frame after a change may still have the old gain: noisier, it passed for the sharpest and pushed the others out */ g_mutex_unlock(&c->lock); return;
 	}
 	/* newest frames first, as long as exposure is the same and the lens was at rest */
 	Copy *k = g_new0(Copy, 1); k->c = c; k->s = s; const Buf *l = &c->b[c->held[c->nheld - 1]]; s->us = l->us; s->gain = l->gain; int keep = c->nfrozen ? 0 : c->nheld; /* the previous burst is still being copied: take the next frames */
