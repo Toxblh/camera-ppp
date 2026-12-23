@@ -7,7 +7,7 @@ fast = ['-O3', '-ffast-math', '-Wno-misleading-indentation']
 if host_machine.cpu_family() == 'aarch64'
   fast += cc.get_supported_arguments('-mcpu=cortex-a72', '-mlow-precision-div', '-mlow-precision-sqrt')
 endif
-engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/camera.c', 'src/video.c', 'src/steady.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
+engine = static_library('engine', 'src/process.c', 'src/process-front.c', 'src/camera.c', 'src/video.c', 'src/steady.c', 'src/gyro.c', 'src/astro.c', 'src/darkcal.c', 'src/ultrahdr.c', c_args: fast,
   dependencies: [dependency('gio-2.0'), dependency('epoxy'), dependency('libjpeg'), dependency('threads'), dependency('gstreamer-app-1.0'), dependency('gstreamer-video-1.0'), cc.find_library('m')])
 # the interface holds focus and exposure for good as soon as the engine can (see Viewfinder.hold_at)
 hold = import('fs').read('src/camera.h').contains('ppp_camera_set_lock') ? ['--define=PPP_LOCK'] : []

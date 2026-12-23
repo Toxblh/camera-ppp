@@ -1,0 +1,4 @@
+# The motion sensor of the PinePhone Pro is one chip with one stream of samples for one reader. Screen rotation needs the
+# accelerometer a few times a second and can just ask for it; the stream, 200 and more a second with the gyroscope, is the camera's.
+ACTION!="remove", SUBSYSTEM=="iio", ATTR{name}=="mpu6500", ENV{IIO_SENSOR_PROXY_TYPE}="iio-poll-accel", GROUP="video", MODE="0660", \
+  RUN+="/bin/sh -c 'cd /sys%p && chgrp video sampling_frequency current_timestamp_clock buffer/* buffer0/* scan_elements/*_en trigger/current_trigger; chmod g+w sampling_frequency current_timestamp_clock buffer/enable buffer/length buffer/watermark buffer0/*_en scan_elements/*_en trigger/current_trigger'"

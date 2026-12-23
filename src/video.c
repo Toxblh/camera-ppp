@@ -163,7 +163,7 @@ static void steady(PppCamera *c, const guint8 *y, int stride)
 	for (int j = 0; j < H4; j++) { memcpy(row, y + (size_t) (j * 4 + 1) * stride, W4 * 4); guint8 *o = q4 + j * W4; for (int i = 0; i < W4; i++) o[i] = (row[4 * i] + row[4 * i + 1] + row[4 * i + 2] + row[4 * i + 3] + 2) >> 2; }
 	for (int j = 0; j < H8; j++) { const guint8 *s = q4 + 2 * j * W4, *t = s + W4; guint8 *o = q8 + j * W8; for (int i = 0; i < W8; i++) o[i] = (s[2 * i] + s[2 * i + 1] + t[2 * i] + t[2 * i + 1] + 2) >> 2; }
 	guint n = ++v->n; float d[3] = { 0 }, up = 0; if (v->pvalid) { steady_motion(p4, p8, q4, q8, W4, H4, v->vel, d); leftover(c, p4, q4, W4, H4, d); up = brighter(v, p4, q4, W4, H4, d); }
-	v->bright[n % HIST] = v->bright[(n - 1) % HIST] + up; if (g_getenv("PPP_LEVELS")) g_message("level %u: %+.4f, exposure %.0f x%.2f, set %.0f x%.2f, settle %d", n, up, c->us, c->gain, c->tus, c->tgain, c->settle);
+	v->bright[n % HIST] = v->bright[(n - 1) % HIST] + up; if (g_getenv("PPP_LEVELS")) g_message("level %u: %+.4f, exposure %.0f x%.2f, set %.0f x%.2f, settle %d", n, up, c->us, c->gain, c->tus, c->tgain, c->settle); if (g_getenv("PPP_MOTION")) printf("f %" G_GINT64_FORMAT " %.0f %.3f %.3f %.6f\n", c->last, c->us, d[0], d[1], d[2]);
 	v->pvalid = TRUE; const float *old = v->path[(n - 1) % HIST]; float *P = v->path[n % HIST]; for (int a = 0; a < 3; a++) { v->vel[a] = d[a]; P[a] = old[a] + d[a]; }
 	c->speed += .2f * (hypotf(d[0], d[1]) / 33 - c->speed);
 }
