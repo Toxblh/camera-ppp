@@ -268,6 +268,13 @@ static void light_from_cells(const float cells[48 * 64][3], float *orr, float *o
 		float q = 0; for (int y = -4; y <= 4; y++) for (int x = -3; x <= 3; x++) if (i + y >= 0 && i + y < NT && j + x >= 0 && j + x < NG) q += hist[i+y][j+x] * (5 - abs(y)) * (4 - abs(x));
 		float tint = G0 + j * DG; sm[i][j] = q * expf(-tint * tint / (2 * wide * wide)); if (sm[i][j] > best) { best = sm[i][j]; bt = i; bg_ = j; }
 	}
+	/* Things are rarely bluer than their light, but wood, skin and brown are redder: a wooden floor used to pass for the lamp and turned
+	 * white things violet. Under lamps the coolest peak wins that stands clear of the others and has four tenths of the greatest. */
+	if (g_dim > 0) {
+		const float need = best * (1 - .6f * g_dim); float peak[NT], low = best; int at[NT], from = bt;
+		for (int i = 0; i < NT; i++) { peak[i] = 0; at[i] = 0; for (int j = 0; j < NG; j++) if (sm[i][j] > peak[i]) { peak[i] = sm[i][j]; at[i] = j; } }
+		for (int i = from + 1; i < NT - 1; i++) { low = MIN(low, peak[i]); if (peak[i] >= need && peak[i] >= peak[i-1] && peak[i] > peak[i+1] && low < .75f * peak[i]) { bt = i; bg_ = at[i]; low = peak[i]; } }
+	}
 	double a = 0, c = 0, b = 1e-6; for (int y = -5; y <= 5; y++) for (int x = -4; x <= 4; x++) if (bt + y >= 0 && bt + y < NT && bg_ + x >= 0 && bg_ + x < NG) { float h = hist[bt+y][bg_+x]; a += h * (bt + y); c += h * (bg_ + x); b += h; }
 	float t = best > 1 ? a / b / (NT - 1) : .15f, tint = best > 1 ? G0 + c / b * DG : 0;
 	float at = t * all; int i = at > len[0]; if (i) at -= len[0]; at /= len[i]; *orr = expf(P[i][0] + at * (P[i+1][0] - P[i][0]) - tint); *obb = expf(P[i][1] + at * (P[i+1][1] - P[i][1]) - tint);
