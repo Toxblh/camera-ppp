@@ -655,6 +655,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 		if (mode == PPP_MODE_TRIPOD) { us = CLAMP(ev / 1.5f, 40.f, 200000.f); s->target = 16; } else { /* about 2.5 px of smear: 120 ms when propped up, 30 ms in a shaky hand */ us = CLAMP(ev / 4, 40.f, CLAMP(2500 / MAX(c->speed, .001f), 30000, face ? 66000 : 120000)); s->target = ev / us > 7 ? 20 : 14; }
 		if (us > 10000) us = floorf(us / 10000) * 10000; /* whole flickers of a lamp */
 		gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); if (c->m->front) { s->deep = TRUE; s->nblack = NBLACK_FRONT; s->push = MAX(gain / DEEP_GAIN, 1); gain = MIN(gain, DEEP_GAIN); } s->fixed = TRUE; c->want = s; c->wskip = 2;
+		g_message("long shot: %.0f us x%.2f, the viewfinder has %.0f us x%.2f and wants %.0f, burnt out %.2f %%", us, gain, c->tus, c->tgain, c->tev, c->burnt * 100);
 		/* in the dark the phase says little: go through the distances once, by contrast, before the light is changed */
 		if (c->lfd >= 0 && c->fstate != PPP_FOCUS_LOCKED && c->tev > 150000) { s->then_us = us; s->then_gain = gain; if (!c->sweep) { c->ffrom = c->fpos; c->sweep = 1; c->fiter = 0; c->fstate = PPP_FOCUS_SEEKING; ppp_lens(c, 150); c->fwait = 3; } } else ppp_expose(c, us, gain); /* the first frame after a change may still have the old gain: noisier, it passed for the sharpest and pushed the others out */ g_mutex_unlock(&c->lock); return;
 	}
