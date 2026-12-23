@@ -20,7 +20,8 @@
 #define HIST 64
 #define NP 3
 #define META V4L2_BUF_TYPE_META_OUTPUT
-#define K_TONE 1.5f              /* raw value 1/K_TONE is display white */
+#define K_TONE 2.f               /* raw value 1/K_TONE is what the photo calls white; the stop above it rolls off softly, a burnt out lamp is just about white */
+#define BRIGHT .48f              /* raw value the lights of the scene, its 98th percentile, are exposed for: as bright as the photo */
 
 struct Video {
 	int flat, pedestal, noflt, dpf, sum, summed, skip; guint32 *acc; char *sumto; /* experiment: averages of many frames under other ISP settings, tools/isp-sum.c */
@@ -32,7 +33,7 @@ struct Video {
 	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; struct Encoder *enc; GThread *filmer, *film_thread;
 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
 	guint8 lin[256]; float linf[256];
-	gboolean pvalid; float blackgain;   /* the gain the ISP's black level was set for */
+	gboolean pvalid; float blackgain;   /* the gain the ISP's black level was set for */ float trg, tbg; /* the light as it is measured, averaged; c->rg and bg follow it, see whiten() */
 	/* contrast focus */
 	float sharp, best; int bestpos, step, left; int wait;
 	/* recording */
@@ -47,10 +48,11 @@ static float curve(float x)
 	v = v > .8f ? .8f + .2f * (1 - expf((.8f - v) * 4)) : v; return CLAMP(v <= .0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - .055f, 0, 1);
 }
 
-/* film is a little more vivid than the photo, as people expect from a phone */
+/* The curve works on red, green and blue apart and makes colours stronger already, some 10 to 30 % over the photo: enough of that by
+ * day. At high gain the noise has more colour than the scene, so there it is held back. */
 static void film_color(PppCamera *c, float m[9], float g[3])
 {
-	float a[9]; static const float Y[3] = { .2126f, .7152f, .0722f }; const float s = 1.15f; c->m->eng->color(c->rg, c->bg, a, g);
+	float a[9]; static const float Y[3] = { .2126f, .7152f, .0722f }; const float s = 1 - .3f * CLAMP((c->gain - 4) / 12, 0.f, 1.f); c->m->eng->color(c->rg, c->bg, a, g);
 	for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++) { float l = Y[0] * a[k] + Y[1] * a[3 + k] + Y[2] * a[6 + k]; m[3 * i + k] = l + s * (a[3 * i + k] - l); }
 }
 /* ---- ISP parameters ---- */
@@ -184,11 +186,18 @@ static void follow(PppCamera *c)
 	for (int a = 0; a < 3; a++) { float e = P[a] - v->soft[a], f = fabsf(e) / lim[a]; v->soft[a] += e * MIN(g + .5f * f * f * f, 1); v->soft[a] = CLAMP(v->soft[a], P[a] - lim[a], P[a] + lim[a]); }
 }
 
+/* White balance glides. What is measured wanders with what stands in the frame, by some hundredths, more on a coloured thing; the light
+ * itself seldom changes. So a small difference is made up over many seconds, a large one that lasts in two or so, in steps nobody sees. */
+static void whiten(PppCamera *c)
+{
+	Video *v = c->v; if (v->trg <= 0) return; const float r = logf(v->trg / c->rg), b = logf(v->tbg / c->bg), d = hypotf(r, b), k = (.004f + .036f * CLAMP((d - .05f) / .05f, 0.f, 1.f)) * (v->filmer ? 1 : 3);
+	const gboolean black = fabsf(c->gain / MAX(v->blackgain, .1f) - 1) > .1f; if (d * k < .0002f && !black) return; c->rg *= expf(k * r); c->bg *= expf(k * b); params(c, FALSE);
+}
 static void measure(PppCamera *c, const guint8 *y, int stride)
 {
-	Video *v = c->v; int hist[256] = { 0 }, n = 0; double roi = 0; int rn = 0; const int w = c->m->sw, h = c->m->sh, rx = c->roix * w, ry = c->roiy * h; guint8 row[4352]; const guint8 *uv = y + (size_t) h * stride; const gboolean light = c->seq % 12 == 1;
+	Video *v = c->v; int hist[256] = { 0 }, n = 0; double roi = 0, mid = 0; int rn = 0, mn = 0; const int w = c->m->sw, h = c->m->sh, rx = c->roix * w, ry = c->roiy * h; guint8 row[4352]; const guint8 *uv = y + (size_t) h * stride; const gboolean light = c->seq % 12 == 1;
 	float cells[48 * 64][3]; if (light) memset(cells, 0, sizeof cells);
-	for (int j = 24; j < h - 24; j += 32) { memcpy(row, y + (size_t) j * stride, w); for (int i = 24; i < w - 24; i += 8) { hist[row[i]]++; n++; if (ABS(i - rx) < w / 10 && ABS(j - ry) < h / 10) { roi += v->linf[row[i]]; rn++; } } }
+	for (int j = 24; j < h - 24; j += 32) { memcpy(row, y + (size_t) j * stride, w); for (int i = 24; i < w - 24; i += 8) { hist[row[i]]++; n++; if (ABS(i - rx) < w / 10 && ABS(j - ry) < h / 10) { roi += v->linf[row[i]]; rn++; } if (ABS(2 * i - w) < w / 2 && ABS(2 * j - h) < h / 2) { mid += v->linf[row[i]]; mn++; } } }
 	int a = 0, q = 255; while (q > 17 && (a += hist[q]) < n / 50) q--;
 	if (light) {
 		/* undo tone curve, matrix and gains: back to what the sensor saw */
@@ -198,10 +207,14 @@ static void measure(PppCamera *c, const guint8 *y, int stride)
 			for (int cx = 1; cx < 64; cx++) { int i = cx * w / 64 & ~1; float Y = 0, U = 0, V = 0; for (int k = 0; k < 8; k += 2) { Y += row[i + k]; U += ruv[i + k]; V += ruv[i + k + 1]; } Y = (Y / 4 - 16) / 219; U = (U / 4 - 128) / 224; V = (V / 4 - 128) / 224;
 				float rgb[3] = { Y + 1.5748f * V, Y - .1873f * U - .4681f * V, Y + 1.8556f * U }; if (rgb[0] > .93f || rgb[1] > .93f || rgb[2] > .93f || Y < .06f) continue; for (int k = 0; k < 3; k++) rgb[k] = v->linf[CLAMP(lrintf(rgb[k] * 219 + 16), 0, 255)];
 				float *o = cells[cy * 64 + cx]; int li = cy * 16 / 48 * 17 + cx * 16 / 64; for (int k = 0; k < 3; k++) o[k] = MAX((I[3*k] * rgb[0] + I[3*k+1] * rgb[1] + I[3*k+2] * rgb[2]) / g[k] / c->m->eng->lens_table(k)[li] * 239, 0); } }
-		float rg, bg, s = c->seq < 40 ? .7f : .12f; c->m->eng->scene(c->gain, c->tev); c->m->eng->light_from_cells(cells, &rg, &bg); if (fabsf(rg - c->rg) + fabsf(bg - c->bg) > .01f || fabsf(c->gain / MAX(v->blackgain, .1f) - 1) > .1f) { c->rg += s * (rg - c->rg); c->bg += s * (bg - c->bg); params(c, FALSE); }
+		float rg, bg; c->m->eng->scene(c->gain, c->tev); c->m->eng->light_from_cells(cells, &rg, &bg); const gboolean start = c->seq < 60 && !v->filmer; const float s = v->trg <= 0 ? 1 : start ? .7f : .2f; v->trg += s * (rg - v->trg); v->tbg += s * (bg - v->tbg);
+		if (start) { c->rg = v->trg; c->bg = v->tbg; params(c, FALSE); } if (g_getenv("PPP_LEVELS")) g_message("light %u: %.4f %.4f, taken %.4f %.4f, centre %.3f of %.3f", v->n, rg, bg, c->rg, c->bg, mid / mn, v->linf[q]);
 	}
+	if (c->seq >= 60 || v->filmer) whiten(c);
 	if (c->settle) return;
-	float top = v->linf[MIN(q, 255)], f = q >= 232 ? .6f : .52f / MAX(top, .01f); if (c->tapped && rn) f = CLAMP(.2f / MAX(roi / rn, .004f), f * .4f, f * 2.5f);
+	float top = v->linf[MIN(q, 255)], f = BRIGHT / MAX(top, .01f); if (c->tapped && rn) f = CLAMP(.15f / MAX(roi / rn, .004f), f * .4f, f * 2.5f);
+	/* against a window: what stands in the middle gets more light, as much as the roll-off of the lights has room for */
+	else f = CLAMP(.06f / MAX(mid / mn, .004f), f, f * 1.5f);
 	if (f > .85f && f < 1.18f) return; f = powf(CLAMP(f, .3f, 4.f), .6f); if (v->filmer) f = CLAMP(f, .84f, 1.19f); /* so much the film makes a glide of, see glide() */
 	float us, gain, ev = CLAMP(c->tev * f, 40.f, 480000.f); ppp_program(c, ev, 30000, &us, &gain); us = MIN(us, 30000); gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); if (fabsf(us * gain / (c->tus * c->tgain) - 1) > .04f) { c->tev = us * gain; ppp_expose(c, us, gain); c->settle = 3; }
 }
