@@ -1,7 +1,7 @@
 /* Burst merge and development.
  *
  * 1. align:  global offset, then 64 px tiles down to sub-pixel, fitted to an
- *            affine motion plus a smooth local rest
+ *            affine and slightly bent motion plus a smooth local rest
  * 2. merge:  gather actual CFA samples around their subpixel positions,
  *            then reconstruct shared detail and recover clipped green.
  *            At 2x sample four interleaved grids in the centre crop.
@@ -62,6 +62,7 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
 /* Plausible lights, in rear terms: warm lamp, D50, blue sky. The factory's whites (HZ, A, TL84, D50, D65), brought to this module by the white in its
  * memory, lie within 4 % of this line; from the rear camera's line they were 9 to 20 % off, which passed for a green tint. */
 #define LIGHTS { { logf(.86f), logf(.35f) }, { logf(.51f), logf(.538f) }, { logf(.39f), logf(.74f) } }
+#define FOCAL 2625.    /* pixels: 2.94 mm */
 #define LENS_SPAN .12f   /* the sides have the red of daylight from D50 on */
 #define LSC_WARM CAL_FRONT_WARM
 #define LSC_DAY CAL_FRONT_DAY
@@ -94,6 +95,7 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
 #define LSC_WARM CAL_LSC_WARM
 #define LSC_DAY CAL_LSC_DAY
 #define LIGHTS { { logf(.86f), logf(.35f) }, { logf(CAL_WHITE_DAY[0]), logf(CAL_WHITE_DAY[1]) }, { logf(.48f), logf(.90f) } }
+#define FOCAL 3400.    /* pixels, as shaken bursts have it, 170 px off */
 #define LENS_SPAN .25f
 #endif
 #define PPP_OUT_W (W - 2 * PPP_CROP)
@@ -472,22 +474,27 @@ static void refine(const Pyr *A, const Pyr *B, int x, int y, int u, int v, doubl
 	r[2] += du; r[3] += dv; r[4] = MIN(2.,MAX(0.,contrast-.15));
 }
 
+/* Where the hand has moved the picture: affine, and bent, because a camera that turns moves the sides of the picture more than its
+ * middle (a shift of 170 px is 48 px more in the corners), and because its rows are read one after another. X,Y -.5 to .5. */
+#define BEND 6
+static inline double bend(const double *c, double X, double Y) { return c[0]+c[1]*X+c[2]*Y+c[3]*X*X+c[4]*X*Y+c[5]*Y*Y; }
+
 static void align(int i, void *p)
 {
 	Job *j = p; if (i == j->ref) { memset(j->fu[i], 0, sizeof j->fu[i]); memset(j->fv[i], 0, sizeof j->fv[i]); return; }
 	const Pyr *A = &j->pyr[j->ref], *B = &j->pyr[i]; int gu = 0, gv = 0; double best = 1e18;
-	for (int v = -10; v <= 10; v++) for (int u = -10; u <= 10; u++) { /* +-320 sensor px */
+	for (int v = -16; v <= 16; v++) for (int u = -16; u <= 16; u++) { /* +-512 sensor px */
 		int w = A->w[4], h = A->h[4], x0 = MAX(0, -u), y0 = MAX(0, -v), x1 = MIN(w, w - u), y1 = MIN(h, h - v);
 		double c = ssd(A->l[4] + y0 * w + x0, w, B->l[4] + (y0 + v) * w + x0 + u, w, x1 - x0, y1 - y0) / 16. / (double) ((x1 - x0) * (y1 - y0)) + .002 * (u * u + v * v);
 		if (c < best) { best = c; gu = u; gv = v; } }
-	/* Refine the affine prediction from the level above. */
-	float cu[6] = { gu*2, 0, 0, gv*2, 0, 0 };
+	/* Refine the prediction from the level above. */
+	double cu[2][BEND] = { { gu*2 }, { gv*2 } };
 	for (int l = 3; l >= 0; l--) {
 		int s = TILE, nx = (A->w[l] + s - 1) / s, ny = (A->h[l] + s - 1) / s, rad = l == 3 ? 3 : 1; double *R = malloc(nx * ny * 5 * sizeof *R); int k = 0;
 		if (!R) { j->failed = 1; return; }
 		for (int ty = 0; ty < ny; ty++) for (int tx = 0; tx < nx; tx++) {
 			int x = tx * s, y = ty * s; float X = (x + s * .5f) / A->w[l] - .5f, Y = (y + s * .5f) / A->h[l] - .5f;
-			int u0 = lrintf(cu[0] + cu[1] * X + cu[2] * Y), v0 = lrintf(cu[3] + cu[4] * X + cu[5] * Y);
+			int u0 = lrint(bend(cu[0], X, Y)), v0 = lrint(bend(cu[1], X, Y));
 			double *r = R + 5*k++; r[0] = X; r[1] = Y;
 			if (!l) { refine(A,B,x,y,u0,v0,r); continue; }
 			int bu = u0, bv = v0;
@@ -502,27 +509,27 @@ static void align(int i, void *p)
 			double curvature = MIN(a+b-2*lo,t+d-2*lo)/(lo+1);
 			r[4] = MAX(MAX(a,b),MAX(t,d)) < 1e8 && curvature > .02 ? MIN(curvature,2.) : 0;
 		}
-		/* robust affine fit */
-		double e2 = l == 0 ? .25 : 1; float nc[6]; memcpy(nc, cu, sizeof nc);
+		/* robust fit; the coarsest level has too few tiles for more than an affine one */
+		const double e2 = l == 0 ? .25 : 1; const int m = l == 3 ? 3 : BEND; double nc[2][BEND]; memcpy(nc, cu, sizeof nc);
 		for (int it = 0; it < 8; it++) {
-			double M[3][3] = { {0} }, bu[3] = { 0 }, bv[3] = { 0 }, sw = 0;
-			for (int q = 0; q < k; q++) { double *r = R + 5 * q; if (r[4] <= 0) continue; double du = r[2] - (nc[0] + nc[1] * r[0] + nc[2] * r[1]), dv = r[3] - (nc[3] + nc[4] * r[0] + nc[5] * r[1]), w = r[4] / (1 + (du * du + dv * dv) / e2); if (!it) w = r[4]; double f[3] = { 1, r[0], r[1] }; sw += w; for (int a = 0; a < 3; a++) { bu[a] += w * f[a] * r[2]; bv[a] += w * f[a] * r[3]; for (int b = 0; b < 3; b++) M[a][b] += w * f[a] * f[b]; } }
+			double M[BEND][BEND+2] = { {0} }, sw = 0;
+			for (int q = 0; q < k; q++) { const double *r = R + 5 * q; if (r[4] <= 0) continue; const double X = r[0], Y = r[1], du = r[2] - bend(nc[0], X, Y), dv = r[3] - bend(nc[1], X, Y), w = l == 3 && !it ? r[4] : r[4] / (1 + (du * du + dv * dv) / e2), f[BEND+2] = { 1, X, Y, X * X, X * Y, Y * Y, r[2], r[3] }; sw += w; for (int a = 0; a < m; a++) for (int b = 0; b < BEND+2; b++) M[a][b] += w * f[a] * f[b]; }
 			if (sw < .5) break;
-			/* pull the slopes towards zero: few tiles must not invent a rotation */
-			M[1][1] += .001 * sw; M[2][2] += .001 * sw;
-			double det = M[0][0]*(M[1][1]*M[2][2]-M[1][2]*M[2][1]) - M[0][1]*(M[1][0]*M[2][2]-M[1][2]*M[2][0]) + M[0][2]*(M[1][0]*M[2][1]-M[1][1]*M[2][0]); if (fabs(det) < 1e-12) break;
-			double I[3][3] = { { M[1][1]*M[2][2]-M[1][2]*M[2][1], M[0][2]*M[2][1]-M[0][1]*M[2][2], M[0][1]*M[1][2]-M[0][2]*M[1][1] }, { M[1][2]*M[2][0]-M[1][0]*M[2][2], M[0][0]*M[2][2]-M[0][2]*M[2][0], M[0][2]*M[1][0]-M[0][0]*M[1][2] }, { M[1][0]*M[2][1]-M[1][1]*M[2][0], M[0][1]*M[2][0]-M[0][0]*M[2][1], M[0][0]*M[1][1]-M[0][1]*M[1][0] } };
-			for (int a = 0; a < 3; a++) { nc[a] = nc[a + 3] = 0; for (int b = 0; b < 3; b++) { nc[a] += I[a][b] * bu[b] / det; nc[a + 3] += I[a][b] * bv[b] / det; } }
+			/* pull towards the level above, at first towards nothing: few tiles must not invent a rotation */
+			for (int a = 1; a < m; a++) { M[a][a] += .0003 * sw; for (int c = 0; c < 2; c++) M[a][BEND+c] += .0003 * sw * cu[c][a]; }
+			for (int a = 0; a < m; a++) for (int b = 0; b < m; b++) if (b != a) { const double t = M[b][a] / M[a][a]; for (int c = a; c < BEND+2; c++) M[b][c] -= t * M[a][c]; }
+			for (int a = 0; a < m; a++) for (int c = 0; c < 2; c++) nc[c][a] = M[a][BEND+c] / M[a][a];
 		}
-		if (l) for (int a = 0; a < 6; a++) cu[a] = nc[a] * 2; /* same normalised coordinates, twice the pixels */
+		if (l == 3) { /* the bend of a camera that has turned so far, until there are tiles enough to measure it */ const double a = nc[0][0], b = nc[1][0], kx = W/FOCAL, ky = H/FOCAL; nc[0][3] = a*kx*kx; nc[0][4] = b*kx*ky; nc[1][4] = a*kx*ky; nc[1][5] = b*ky*ky; }
+		if (l) for (int a = 0; a < BEND; a++) for (int c = 0; c < 2; c++) cu[c][a] = nc[c][a] * 2; /* same normalised coordinates, twice the pixels */
 		else {
 			for (int ty = 0; ty < TY; ty++) for (int tx = 0; tx < TX; tx++) { /* smooth local rest: rolling shutter, parallax */
 				static const float kernel[] = {1,.80074f,.41111f,.13534f};
 				double su = 0, sv = 0, sw = .6; float X = (tx * s + s * .5f) / GW - .5f, Y = (ty * s + s * .5f) / GH - .5f;
-				for (int b = MAX(0, ty - 3); b <= MIN(ny - 1, ty + 3); b++) for (int a = MAX(0, tx - 3); a <= MIN(nx - 1, tx + 3); a++) { double *r = R + 5 * (b * nx + a); double du = r[2] - (nc[0] + nc[1] * r[0] + nc[2] * r[1]), dv = r[3] - (nc[3] + nc[4] * r[0] + nc[5] * r[1]), d2 = du * du + dv * dv; if (r[4] <= 0 || d2 > 4) continue; double w = r[4] * kernel[abs(a-tx)] * kernel[abs(b-ty)]; su += w * du; sv += w * dv; sw += w; }
-				j->fu[i][ty][tx] = nc[0] + nc[1] * X + nc[2] * Y + su / sw; j->fv[i][ty][tx] = nc[3] + nc[4] * X + nc[5] * Y + sv / sw;
+				for (int b = MAX(0, ty - 3); b <= MIN(ny - 1, ty + 3); b++) for (int a = MAX(0, tx - 3); a <= MIN(nx - 1, tx + 3); a++) { double *r = R + 5 * (b * nx + a); double du = r[2] - bend(nc[0], r[0], r[1]), dv = r[3] - bend(nc[1], r[0], r[1]), d2 = du * du + dv * dv; if (r[4] <= 0 || d2 > 4) continue; double w = r[4] * kernel[abs(a-tx)] * kernel[abs(b-ty)]; su += w * du; sv += w * dv; sw += w; }
+				j->fu[i][ty][tx] = bend(nc[0], X, Y) + su / sw; j->fv[i][ty][tx] = bend(nc[1], X, Y) + sv / sw;
 			}
-			float m = 0; for (int q = 0; q < 4; q++) { float X = q & 1 ? .5f : -.5f, Y = q & 2 ? .5f : -.5f; m = MAX(m, hypotf(nc[0] + nc[1] * X + nc[2] * Y, nc[3] + nc[4] * X + nc[5] * Y)); } j->shake[i] = 2 * m;
+			float m = 0; for (int q = 0; q < 4; q++) { float X = q & 1 ? .5f : -.5f, Y = q & 2 ? .5f : -.5f; m = MAX(m, hypot(bend(nc[0], X, Y), bend(nc[1], X, Y))); } j->shake[i] = 2 * m;
 		}
 		free(R);
 	}
@@ -532,6 +539,15 @@ static inline void flow_at(const Job *j, int i, float x, float y, float *u, floa
 	float a = CLAMP(x / TILE - .5f, 0.f, TX - 1.001f), b = CLAMP(y / TILE - .5f, 0.f, TY - 1.001f); int xi = a, yi = b; a -= xi; b -= yi;
 #define L4(f) ((1 - b) * ((1 - a) * f[i][yi][xi] + a * f[i][yi][xi + 1]) + b * ((1 - a) * f[i][yi + 1][xi] + a * f[i][yi + 1][xi + 1]))
 	*u = L4(j->fu); *v = L4(j->fv);
+}
+
+/* The lens darkens the sides up to threefold, so what a hand moves by 170 px changes its brightness by as much as 15 %. How a sample
+ * found (u,v) half-size pixels away from block (a,b) compares with one taken in the block itself, for each colour. */
+static inline void shade(int a, int b, float u, float v, float *s)
+{
+	const float gx = 16.f/BX, gy = 16.f/BY, at[2][2] = { { (a+.5f)*gx, (b+.5f)*gy }, { (a+.5f+u*.125f)*gx, (b+.5f+v*.125f)*gy } }; float l[2][3];
+	for (int i = 0; i < 2; i++) { const float x = CLAMP(at[i][0],0.f,15.99f), y = CLAMP(at[i][1],0.f,15.99f); const int xi = x, yi = y; const float f = x-xi, g = y-yi; for (int c = 0; c < 3; c++) { const float *q = g_lsc[c]+yi*17+xi; l[i][c] = (1-g)*((1-f)*q[0]+f*q[1])+g*((1-f)*q[17]+f*q[18]); } }
+	for (int c = 0; c < 3; c++) s[c] = CLAMP(l[1][c]/l[0][c],.7f,1.4f);
 }
 
 /* Equal-brightness objects can move without disturbing the alignment
@@ -585,16 +601,16 @@ static void trust(int i, void *p)
 	for (int b = 0; b < BY; b++) for (int a = 0; a < BX; a++) {
 		float u, v; int x = a * 8, y = b * 8; flow_at(j, i, x + 4, y + 4, &u, &v); int ui = floorf(u), vi = floorf(v); int fx = (u - ui) * 16, fy = (v - vi) * 16; t[b][a] = 0;
 		if (x + ui < 0 || y + vi < 0 || x + ui + 9 >= GW || y + vi + 9 >= GH || x + 8 > GW) continue;
-		int sad = 0, sd = 0, sa = 0;
+		int sad = 0, sd = 0, sa = 0; float s[3]; shade(a,b,u,v,s); const int k = lrintf((s[1]-1)*4096), dark = lrintf(j->black*32);
 		for (int yy = 0; yy < 8; yy++) { const uint16_t *q = A + (size_t) (y + yy) * GW + x, *r = B + (size_t) (y + yy + vi) * GW + x + ui;
-			for (int xx = 0; xx < 8; xx++) { int c = ((16 - fy) * ((16 - fx) * r[xx] + fx * r[xx + 1]) + fy * ((16 - fx) * r[xx + GW] + fx * r[xx + GW + 1]) + 16) >> 5, e = q[xx] * 8, d = c - e; sad += abs(d); sd += d; sa += e; } }
+			for (int xx = 0; xx < 8; xx++) { int c = ((16 - fy) * ((16 - fx) * r[xx] + fx * r[xx + 1]) + fy * ((16 - fx) * r[xx + GW] + fx * r[xx + GW + 1]) + 16) >> 5, e = q[xx] * 8, d = c + ((c - dark) * k >> 12) - e; sad += abs(d); sd += d; sa += e; } }
 		float mean = sa / 2048.f, sig = sqrtf((j->shot*MAX(mean-j->black,0.f)+j->read) * (.25f * .141f + .25f * .11f)); /* after averaging the CFA cell and the binomial */
 		float m1 = sad / 2048.f / (0.960f * sig + .012f * mean + .25f), m2 = fabsf(sd / 2048.f) / (0.425f * sig + .012f * mean + .25f);
 		float color[4], diff = 0;
 		int sx = (x+lrintf(u))*2, sy = (y+lrintf(v))*2;
 		if (j->wide) cell_mean(j->raw[i],sx,sy,1,color);
 		else cell_mean(j->raw[i],sx,sy,0,color);
-		for (int k = 0; k < 4; k++) diff = MAX(diff,fabsf(color[k]-j->means[b][a][k]));
+		for (int k = 0; k < 4; k++) diff = MAX(diff,fabsf((color[k]-j->black)*s[(k+1)/2]+j->black-j->means[b][a][k]));
 		float m3 = diff/(0.80f*sig+.035f*mean+.7f);
 		t[b][a] = CLAMP(2.6f - MAX(m3,MAX(m1,m2*.75f)),0.f,1.f);
 	}
@@ -656,15 +672,16 @@ static inline void add_tap(uint32_t *p, uint16x8_t v, uint16_t k)
 	vst1q_u32(p+4, vmlal_n_u16(vld1q_u32(p+4),vget_high_u16(v),k));
 }
 #endif
-typedef struct { uint32_t sum[2][2][3][8][8], weight[2][2][3]; } Accum;
+typedef struct { uint32_t sum[2][2][3][8][8], weight[2][2][3]; float dark[2][2][3]; } Accum;
 
 static inline void gather(Accum *restrict acc, const uint8_t *restrict raw, int wide,
-                          int sx, int sy, float dx, float dy, float confidence, float width)
+                          int sx, int sy, float dx, float dy, float confidence, float width, const float *shade)
 {
-	uint16_t k[9];
+	uint16_t k[9], lit[3][9];      /* the samples' weights, and with the lens made up for */
 	for (int i = 0; i < 9; i++) {
 		float x = i%3-1-dx, y = i/3-1-dy;
 		k[i] = 8192.f*confidence*fexp2(-width*(x*x+y*y)) + .5f;
+		for (int c = 0; c < 3; c++) lit[c][i] = k[i]*shade[c] + .5f;
 	}
 	for (int y = 0; y < 2; y++) for (int x = 0; x < 2; x++) {
 		int row = (sy+y)&1, col = (sx+x)&1;
@@ -672,16 +689,18 @@ static inline void gather(Accum *restrict acc, const uint8_t *restrict raw, int 
 		int center = even ? c : 1, horiz = even ? 1 : c;
 		int vert = even ? 1 : d, diag = even ? d : 1;
 		uint32_t *den = acc->weight[y][x];
-		den[center] += k[4]; den[horiz] += k[3]+k[5]; den[vert] += k[1]+k[7]; den[diag] += k[0]+k[2]+k[6]+k[8];
+		uint32_t add[3] = {0}; add[center] += k[4]; add[horiz] += k[3]+k[5]; add[vert] += k[1]+k[7]; add[diag] += k[0]+k[2]+k[6]+k[8];
+		for (int i = 0; i < 3; i++) { den[i] += add[i]; acc->dark[y][x][i] += add[i]*(1-shade[i]); }
 #if !SIMD
 		for (int i = 0; i < 8; i++) {
 			const uint8_t *r = raw + ((sy+y+2*i)*W+sx+x-1-W)*(wide+1);
 			uint32_t *restrict a = acc->sum[y][x][c][i], *restrict b = acc->sum[y][x][d][i], *restrict g = acc->sum[y][x][1][i];
 			for (int j = 0; j < 8; j++) {
 #define PIX(t) ((uint32_t)sample(r,2*j+(t),wide))
-				uint32_t p = PIX(W+1)*k[4], h = PIX(W)*k[3] + PIX(W+2)*k[5];
-				uint32_t v = PIX(1)*k[1] + PIX(2*W+1)*k[7];
-				uint32_t q = PIX(0)*k[0] + PIX(2)*k[2] + PIX(2*W)*k[6] + PIX(2*W+2)*k[8];
+				const uint16_t *K = lit[center], *L = lit[horiz], *M = lit[vert], *N = lit[diag];
+				uint32_t p = PIX(W+1)*K[4], h = PIX(W)*L[3] + PIX(W+2)*L[5];
+				uint32_t v = PIX(1)*M[1] + PIX(2*W+1)*M[7];
+				uint32_t q = PIX(0)*N[0] + PIX(2)*N[2] + PIX(2*W)*N[6] + PIX(2*W+2)*N[8];
 #undef PIX
 				a[j] += even ? p : h; b[j] += even ? q : v; g[j] += even ? h+v : p+q;
 			}
@@ -697,13 +716,13 @@ static inline void gather(Accum *restrict acc, const uint8_t *restrict raw, int 
 		for (int x = 0; x < 2; x++) {
 			int row = (sy+i)&1, even = ((sx+x)&1) == row, c = 2*row;
 			uint32_t (*s)[8][8] = acc->sum[i&1][x];
-			uint32_t *a = s[even ? c : 1][i/2], *b = s[even ? 1 : c][i/2];
-			uint32_t *d = s[even ? 2-c : 1][i/2], *e = s[even ? 1 : 2-c][i/2];
-			add_tap(a,cur.p[x+1],k[4]);
-			add_tap(b,cur.p[x],k[3]); add_tap(b,cur.p[x+2],k[5]);
-			add_tap(d,prev.p[x],k[0]); add_tap(d,prev.p[x+2],k[2]);
-			add_tap(d,next.p[x],k[6]); add_tap(d,next.p[x+2],k[8]);
-			add_tap(e,prev.p[x+1],k[1]); add_tap(e,next.p[x+1],k[7]);
+			const int ca = even ? c : 1, cb = even ? 1 : c, cd = even ? 2-c : 1, ce = even ? 1 : 2-c;
+			uint32_t *a = s[ca][i/2], *b = s[cb][i/2], *d = s[cd][i/2], *e = s[ce][i/2];
+			add_tap(a,cur.p[x+1],lit[ca][4]);
+			add_tap(b,cur.p[x],lit[cb][3]); add_tap(b,cur.p[x+2],lit[cb][5]);
+			add_tap(d,prev.p[x],lit[cd][0]); add_tap(d,prev.p[x+2],lit[cd][2]);
+			add_tap(d,next.p[x],lit[cd][6]); add_tap(d,next.p[x+2],lit[cd][8]);
+			add_tap(e,prev.p[x+1],lit[ce][1]); add_tap(e,next.p[x+1],lit[ce][7]);
 		}
 		prev = cur; cur = next;
 	}
@@ -724,7 +743,7 @@ static inline void gather(Accum *restrict acc, const uint8_t *restrict raw, int 
 #ifndef KEEN
 #define KEEN .8f
 #endif
-typedef struct { float k, dx, dy; int sx, sy; } Hit;
+typedef struct { float k, dx, dy; int sx, sy; float shade[3]; } Hit;
 static void served(const Hit *h, int n, float width, float *least, float *noise)
 {
 	float w[4][3] = {{0}}, w2[4][3] = {{0}};
@@ -762,7 +781,7 @@ static void merge_tile(int task, void *p)
 		for (int i = 0; i < j->n; i++) {
 			float confidence = j->trust[i][by][bx] * j->sharp[i];
 			if (i != j->ref && (j->drop[i] < .15f || confidence <= 0)) continue;
-			float u, v; flow_at(j,i,bx*8+4,by*8+4,&u,&v); u *= 2; v *= 2;
+			float u, v; flow_at(j,i,bx*8+4,by*8+4,&u,&v); Hit *h = hit+hits; shade(bx,by,u,v,h->shade); u *= 2; v *= 2;
 			if (fine) { u += (phase&1) ? .25f : -.25f; v += (phase&2) ? .25f : -.25f; }
 			int iu = lrintf(u), iv = lrintf(v), sx = x0+iu, sy = y0+iv;
 			/* The outside rows are only used for tone statistics. */
@@ -771,13 +790,13 @@ static void merge_tile(int task, void *p)
 				sx = CLAMP(sx,2,W-BLK-2); sy = CLAMP(sy,2,H-BLK-2);
 			}
 			sw += confidence; sw2 += confidence*confidence;
-			id[hits] = i; hit[hits++] = (Hit){confidence,u-iu,v-iv,sx,sy};
+			h->k = confidence; h->dx = u-iu; h->dy = v-iv; h->sx = sx; h->sy = sy; id[hits++] = i;
 		}
 		if (!fine) width = keen(hit,hits,j->width[by][bx],&more);
 		for (int i = 0; i < hits; i++) {
 			const Hit *h = hit+i;
-			if (j->wide) gather(&acc,j->raw[id[i]],1,h->sx,h->sy,h->dx,h->dy,h->k,width);
-			else gather(&acc,j->raw[id[i]],0,h->sx,h->sy,h->dx,h->dy,h->k,width);
+			if (j->wide) gather(&acc,j->raw[id[i]],1,h->sx,h->sy,h->dx,h->dy,h->k,width,h->shade);
+			else gather(&acc,j->raw[id[i]],0,h->sx,h->sy,h->dx,h->dy,h->k,width,h->shade);
 		}
 		/* The squared normalised weights estimate inverse effective frame count. */
 		int ox = col*step*BLK+(phase&1), oy = row*step*BLK+(phase>>1);
@@ -788,13 +807,13 @@ static void merge_tile(int task, void *p)
 			/* Store unbalanced sensor values, six fractional bits. Apply
 			 * shading per pixel in the reconstruction pass. */
 			for (int y = 0; y < 2; y++) for (int x = 0; x < 2; x++) {
-				float mul = SCALE*(j->wide ? .25f : 1.f)/acc.weight[y][x][c];
+				float mul = SCALE*(j->wide ? .25f : 1.f)/acc.weight[y][x][c], dark = acc.dark[y][x][c]*j->black*(j->wide ? 4 : 1);
 				for (int i = 0; i < 8; i++) {
 					int sy = oy+(y+2*i)*step;
 					if (sy >= H) break;
 					uint16_t *o = j->mrg[c]+sy*W+ox+x*step;
 					for (int k = 0; k < 8 && ox+(x+2*k)*step < W; k++)
-						o[2*k*step] = mul*acc.sum[y][x][c][i][k]+.5f;
+						o[2*k*step] = mul*(acc.sum[y][x][c][i][k]+dark)+.5f;
 				}
 			}
 		}
