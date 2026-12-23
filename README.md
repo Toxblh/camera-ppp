@@ -49,7 +49,7 @@ Run Settings, "Калибровка матрицы" once for each camera: the bu
   reference view and develops the result. Night exposes 14 to 20 new frames, Tripod 16 at low gain.
 - **Video**: the hardware ISP develops (`video.c` programs it), a 1920x1080 window moves inside a
   larger canvas against hand shake, the Hantro H.264 encoder (driven directly, the GPU draws into its buffers) writes 30 fps, sound is AAC.
-- **Front camera in the dark**: 20 frames of up to 60 ms and 20 without light. The sensor sets its black level again after every change of
+- **Front camera in the dark**: 20 frames of 40 ms, up to 60 in the deepest dark, and 20 without light. The sensor sets its black level again after every change of
   exposure, each time a little differently, so the exposure changes by one line with every frame and the mean of the burst counts. Off with it go the sensor's
   fixed pattern (learned from frames without light), stray rows, and bad pixels found in the burst itself. `tools/deep.c` develops one recorded burst with and without each step.
 - **Focus**: rear phase pixels, 8 in every 32x32 cell. Contrast search as a fallback and in video.
