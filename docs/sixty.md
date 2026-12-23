@@ -56,7 +56,8 @@ Going down is quick (1 s), up slow (5 s), so that the rate does not hunt.
 
 ## Steps in the code
 
-Step 1, fast rows at 30. Small, wins in every film:
+Step 1, fast rows at 30. Small, and only to be done if the noise of a dark film does not grow: in a calm hand the straight line already leaves no more
+than .15 px, and .05 px less will not be seen; the gain is in pans, on foot and wherever the measured movement is wrong (the whole bend is then left, half as much):
 
 1. `Model`: `vw, vh` 2104x1480, `sw, sh` 2048x1480, and the old numbers to fall back to: the driver without the mode answers 2104x1560. `fmt_set`
    compares the width only, so today that is noticed when the stream does not start (tried on the phone); it has to compare the height, and
@@ -94,5 +95,5 @@ row correction only, not step 2, so it is good for the picture, the rate and the
 3. The same dark scene with and without `PPP_RATE=30`: noise.
 4. `PPP_RATE=50`, 10 s of film: "film: ... ms per frame" and lost frames; then 60.
 
-If the picture is broken in 2: `2000x1128` in the driver is Samsung's very window (change the four numbers in `ppp_camera_new`, canvas 1984x1128); if that is
+If the picture is broken in 2: first the receiver's setting (`driver/README.md`, 508800000). Then `2000x1128` in the driver is Samsung's very window (change the four numbers in `ppp_camera_new`, canvas 1984x1128); if that is
 broken as well, the difference is in registers 0x7421, 0x9104 and 0x7bcd, which Samsung sets to 0x5c, 0x04 and 1, and in its separate clock for the link (0x0310 = 1).

@@ -30,6 +30,7 @@ against stubs: for the old modes both drivers write the same registers and value
 `imx258.c` is the driver of the phone's kernel, ALT's `kernel-image-pine` 6.18.29-alt1, with two modes added (GPL-2.0, headers kept).
 Not the one of plain Linux: that one runs the link at 1272 Mbit/s a lane, and the PinePhone Pro patches in ALT's kernel lower it to 1224,
 as the phone cannot do more; they also add the reset line and the supply of the I2C bus. A module built from plain 6.18.29 would lose all that.
+Checked: the unchanged source (the commit before the modes) builds into the same code and tables, byte for byte, as `imx258.ko` in ALT's package.
 
 | mode | read from the sensor | rows, with the pause | row | frames a second |
 |---|---|---|---|---|
@@ -46,6 +47,9 @@ as the phone cannot do more; they also add the reset line and the supply of the 
 - Clocks: 24 MHz / 4 x 204 = 1224 MHz; / (5 x 2) x 4 pixels at once = 489.6 Mpixel/s; 489.6e6 / 5352 / 1524 = 60.03. The link: 1224 Mbit/s
   on 4 lanes, 4.9 Gbit/s; a row of 2104 samples of 10 bits every 10.93 us needs 1.9. The device tree allows 636 MHz (4 lanes), the 24 MHz table's
   first entry, and that is the one used.
+- One thing is new for the phone: its receiver is tuned by the pixel rate the driver states. For the full size that is 1272 Mbit/s (step 0x3b of
+  the receiver's table), for the new modes the true 1224 (step 0x2b, up to 1249), which has never been in use here. If there are link errors or no picture,
+  state 508800000 in `fast_modes` first: the receiver then works as in the full size, only the row time is 3.9 % off.
 - 2104x1560 does not fit into 1/60 s at this clock (57.5 a second), hence 80 rows less. 2000x1128 is Samsung's window, a fallback: it saves the ISP
   a quarter of the pixels but leaves the stabiliser hardly any room up and down. Samsung's 2000x1500 has nothing over 2104x1480.
 - In the present full size mode the driver states 508.8 Mpixel/s while the sensor runs at 489.6: every row and every exposure is 3.9 % longer than
