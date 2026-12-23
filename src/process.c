@@ -57,6 +57,7 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
  * to have a white of its own, 1.168 and 1.005: with what the estimate says of the same lamp that made whites violet. */
 #define SEE_R 1.13f
 #define SEE_B 1.14f
+#define WARM_B .05f   /* the blue taken away under lamps: with the .09 of the rear camera the same wall, cloth, fur and cardboard came out 5 yellower (Lab b) than there */
 /* Plausible lights, in rear terms: warm lamp, D50, blue sky. The factory's whites (HZ, A, TL84, D50, D65), brought to this module by the white in its
  * memory, lie within 4 % of this line; from the rear camera's line they were 9 to 20 % off, which passed for a green tint. */
 #define LIGHTS { { logf(.86f), logf(.35f) }, { logf(.51f), logf(.538f) }, { logf(.39f), logf(.74f) } }
@@ -87,6 +88,7 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
 #define MATRIX_DAY CAL_DAY
 #define SEE_R 1.f
 #define SEE_B 1.f
+#define WARM_B .09f
 #define LSC_WARM CAL_LSC_WARM
 #define LSC_DAY CAL_LSC_DAY
 #define LIGHTS { { logf(.86f), logf(.35f) }, { logf(CAL_WHITE_DAY[0]), logf(CAL_WHITE_DAY[1]) }, { logf(.48f), logf(.90f) } }
@@ -239,7 +241,7 @@ static void color(float rg, float bg, float m[9], float g[3])
 {
 	/* keep some of the warmth of lamp light, as the reference phone does */
 	float warm = CLAMP(1 - (.80f - warmth(rg, bg)) / .2f, 0.f, 1.f);
-	for (int i = 0; i < 9; i++) m[i] = MATRIX[i] * warm + MATRIX_DAY[i] * (1 - warm); g[0] = (1 + .09f * warm) / (rg * SEE_R); g[1] = 1; g[2] = (1 - .09f * warm) / (bg * SEE_B);
+	for (int i = 0; i < 9; i++) m[i] = MATRIX[i] * warm + MATRIX_DAY[i] * (1 - warm); g[0] = (1 + .09f * warm) / (rg * SEE_R); g[1] = 1; g[2] = (1 - WARM_B * warm) / (bg * SEE_B);
 }
 
 static void light_from_cells(const float cells[48 * 64][3], float *orr, float *obb)
