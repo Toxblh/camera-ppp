@@ -17,14 +17,12 @@ for s in S: print('lsc', s['ct'])
 for name, ct in (('WARM', 2856), ('DAY', 6504)):
     s = min(S, key=lambda s: abs(s['ct'] - ct)); t = np.stack([np.array(s['r']), (np.array(s['gr']) + s['gb']) / 2, np.array(s['b'])]) / 1024
     o.write('static const float CAL_LSC_%s[3][289] = {%s};\n' % (name, ',\n'.join('{%s}' % f(q) for q in t)))
-F = [a for a in yaml.safe_load(open(os.path.dirname(__file__) + '/ov8858.yaml'))['algorithms'] if 'LensShadingCorrection' in a][0]['LensShadingCorrection']['sets']
-for name, ct in (('WARM', 2856), ('DAY', 6504)):
-    s = min(F, key=lambda s: abs(s['ct'] - ct)); t = np.stack([np.array(s['r']), (np.array(s['gr']) + s['gb']) / 2, np.array(s['b'])]) / 1024
-    o.write('static const float CAL_FRONT_%s[3][289] = {%s};\n' % (name, ',\n'.join('{%s}' % f(q) for q in t)))
+F = np.load(os.path.dirname(os.path.abspath(__file__)) + '/front-lens.npz')  # tools/gen-front.py
+for name in ('WARM', 'DAY'): o.write('static const float CAL_FRONT_%s[3][289] = {%s};\n' % (name, ',\n'.join('{%s}' % f(q) for q in F[name.lower()])))
 y = np.load(os.path.dirname(__file__) + '/screen.npz')  # tools/chart: this phone in front of a D65 display
 o.write('static const float CAL_DAY[9] = {%s};\nstatic const float CAL_WHITE_DAY[2] = {%s};\n' % (f(y['M']), f(y['white'][[0, 2]])))
 q = np.load(os.path.dirname(__file__) + '/front.npz')
-o.write('static const float CAL_FRONT_M[9] = {%s};\nstatic const float CAL_FRONT_SHADE[4] = {%s};\n' % (f(q['M']), f(q['shade'])))
+o.write('static const float CAL_FRONT_M[9] = {%s}, CAL_FRONT_M_DAY[9] = {%s};\n' % (f(q['M']), f(F['matrix'])))
 d = np.load(L + '/defects.npy')
 for a, b in ((0,9),(0,25),(13,2),(13,18),(16,1),(16,17),(29,10),(29,26)): d[a::32, b::32] = False
 ys, xs = np.nonzero(d); print('single defects', len(ys)); o.write('static const unsigned short CAL_BAD[][2] = {%s};\n' % ','.join('{%d,%d}' % (y, x) for y, x in zip(ys, xs)))

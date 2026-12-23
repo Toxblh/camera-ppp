@@ -50,24 +50,19 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
 /* The sensor's own pixel filter (register 0x5000, on in the driver) smears noise along the rows: neighbours of a colour agree by
  * .2, so averaging a few of them helps less than for white noise, and in the dark nearly all of it is read noise. */
 #define READ_SEEN 1.f
-#define LUMA_N .4f
-#ifndef LUMA_DEEP
-#define LUMA_DEEP .65f
-#endif
-#define SHADE CAL_FRONT_SHADE
-/* The fit behind CAL_FRONT_SHADE (tools/fit-front.py) had samples only where the reference photo overlaps the wide front
- * view. Its dip of 3 % in the red at mid radius is real (a grey wall shows the ring without it), but past r2 = .52 the
- * fourth-order term runs away with no data to hold it: 1.28 times the red in the corners, Lab a +16..+20 on a grey wall in lamp
- * light. Past this radius the correction keeps its last value (1.01): corners +0..+4, the whole wall 0.9 rms instead of 3.6.
- * Daylight never used this term (lens_for fades it out with the light colour). */
-#define SHADE_R2 .55f
-#define MATRIX CAL_FRONT_M
-#define MATRIX_DAY CAL_FRONT_M
+#define LUMA_N .2f
+#define MATRIX CAL_FRONT_M       /* fitted in lamp light (tools/fit-front.py), its neutral point is that lamp */
+#define MATRIX_DAY CAL_FRONT_M_DAY   /* the factory's, neutral is neutral */
 /* colour response against the rear sensor: light estimates are kept in rear terms */
 #define SEE_R 1.13f
 #define SEE_B 1.14f
-#define GAIN_R 1.168f
-#define GAIN_B 1.005f
+/* and what the lamp's matrix takes for white; without this difference by day a white wall came out cyan */
+#define GAIN_R (SEE_R + (1.168f - SEE_R) * warm)
+#define GAIN_B (SEE_B + (1.005f - SEE_B) * warm)
+/* Plausible lights, in rear terms: warm lamp, D50, blue sky. The factory's whites (HZ, A, TL84, D50, D65), brought to this module by the white in its
+ * memory, lie within 4 % of this line; from the rear camera's line they were 9 to 20 % off, which passed for a green tint. */
+#define LIGHTS { { logf(.86f), logf(.35f) }, { logf(.51f), logf(.538f) }, { logf(.39f), logf(.74f) } }
+#define LENS_SPAN .12f   /* the sides have the red of daylight from D50 on */
 #define LSC_WARM CAL_FRONT_WARM
 #define LSC_DAY CAL_FRONT_DAY
 #else
@@ -90,8 +85,6 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
 /* how much of the sensor's noise is left in the luma: photon part, and the share of the read part */
 #define READ_SEEN .45f
 #define LUMA_N .2f
-#define SHADE CAL_SHADE
-#define SHADE_R2 1.f
 #define MATRIX CAL_M
 #define MATRIX_DAY CAL_DAY
 #define SEE_R 1.f
@@ -100,6 +93,8 @@ static inline void noise_params(float gain, int wide, int plain, float *shot, fl
 #define GAIN_B 1.f
 #define LSC_WARM CAL_LSC_WARM
 #define LSC_DAY CAL_LSC_DAY
+#define LIGHTS { { logf(.86f), logf(.35f) }, { logf(CAL_WHITE_DAY[0]), logf(CAL_WHITE_DAY[1]) }, { logf(.48f), logf(.90f) } }
+#define LENS_SPAN .25f
 #endif
 #define PPP_OUT_W (W - 2 * PPP_CROP)
 #define PPP_OUT_H (H - 2 * PPP_CROP)
@@ -212,10 +207,12 @@ static void tone_guide(const float *I, int w, int h, int r, float eps, float *a,
 static float g_lsc[3][289];
 static void lens_for(float rg)
 { /* blend the two libcamera tables by light colour */
-	float k = CLAMP((CAL_LAMP[0] - rg) / .25f, 0.f, 1.f);
+	float k = CLAMP((CAL_LAMP[0] - rg) / LENS_SPAN, 0.f, 1.f);
 	for (int c = 0; c < 3; c++) for (int i = 0; i < 289; i++) {
 		float v = LSC_WARM[c][i] * (1 - k) + LSC_DAY[c][i] * k;
-		if (c != 1) { float x = (i % 17 - 8) / 8.f, y = (i / 17 - 8) / 8.f, r2 = MIN((x * x * W * W + y * y * H * H) / (float) (W * W + H * H), SHADE_R2); const float *s = SHADE + (c ? 2 : 0); v *= expf((1 - k) * (s[0] * r2 + s[1] * r2 * r2)); }
+#ifndef PPP_FRONT
+		if (c != 1) { float x = (i % 17 - 8) / 8.f, y = (i / 17 - 8) / 8.f, r2 = MIN((x * x * W * W + y * y * H * H) / (float) (W * W + H * H), 1.f); const float *s = CAL_SHADE + (c ? 2 : 0); v *= expf((1 - k) * (s[0] * r2 + s[1] * r2 * r2)); }
+#endif
 		g_lsc[c][i] = v;
 	}
 }
@@ -252,7 +249,7 @@ static void color(float rg, float bg, float m[9], float g[3])
 static void light_from_cells(const float cells[48 * 64][3], float *orr, float *obb)
 {
 	/* plausible lights lie on a bent line in log(r/g), log(b/g): lamp, daylight (measured), shade */
-	const float P[3][2] = { { logf(.86f), logf(.35f) }, { logf(CAL_WHITE_DAY[0]), logf(CAL_WHITE_DAY[1]) }, { logf(.48f), logf(.90f) } }; float len[2], all; for (int i = 0; i < 2; i++) len[i] = hypotf(P[i+1][0] - P[i][0], P[i+1][1] - P[i][1]); all = len[0] + len[1];
+	const float P[3][2] = LIGHTS; float len[2], all; for (int i = 0; i < 2; i++) len[i] = hypotf(P[i+1][0] - P[i][0], P[i+1][1] - P[i][1]); all = len[0] + len[1];
 	/* Second axis: green tint, a factor on both ratios. Hardly any by day, when grass and trees would pass for it; up to a third
 	 * in the dark, where the light is made by lamps. The greatest agreement of cells wins, weighed by how likely such a light is. */
 	enum { NT = 48, NG = 24 }; const float G0 = -.06f, DG = .017f, wide = .035f + .13f * g_dim; static float hist[NT][NG], sm[NT][NG]; memset(hist, 0, sizeof hist); lens_table(0);
@@ -1084,13 +1081,7 @@ static void finish_strip(int s, void *p)
 	/* Estimate the variance of structure above the noise floor, then
 	 * average overlapping local fits to avoid printing a box around edges. */
 	float model = j->shot*j->norm*SCALE;
-#ifdef PPP_FRONT
-	/* In the dark, pattern and rows leave half as much again as the merged noise, and no merging makes less of them. At .4 half of
-	 * the flat places passed for texture and kept their grain. */
-	float n2 = (j->deep ? LUMA_DEEP : LUMA_N)*model*j->spread;
-#else
 	float n2 = LUMA_N*model*j->spread;
-#endif
 	float unit_read = j->read*j->norm*SCALE/j->shot;
 	int radius = 3;
 	box_small(Y,A,w,h,radius,T);

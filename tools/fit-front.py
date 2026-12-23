@@ -24,4 +24,11 @@ PR=np.array([1.423,-.348,-.24,-.297,1.077,-.634,-.082,-.351,2.452])
 def res(p): q=np.maximum(model(p),1e-5); return np.r_[((q/q.sum(1,keepdims=True)-Y)*40*wt).ravel(),(p[:9].sum()-3)*5,p[9:13]*.5,p[13:16]*2500,(p[:9]-PR)*1.2,(np.log(q@Yw)-p[16]-p[17]*YL)*2*wt[:,0]]
 p0=np.r_[1.4,-.35,-.24,-.3,1.1,-.63,-.08,-.35,2.45,[0]*8,1]; f=least_squares(res,p0,loss='soft_l1'); q=np.maximum(model(f.x),1e-5); e=np.abs(q/q.sum(1,keepdims=True)-Y).max(1); keep=e<.07
 print('n',len(X),'kept',keep.mean().round(2),'bins',len(idx),'chroma err',np.median(e).round(4)); X,Y,YL,r2,wt=X[keep],Y[keep],YL[keep],r2[keep],wt[keep]; f=least_squares(res,f.x); p=f.x; q=np.maximum(model(p),1e-5); print('err',np.median(np.abs(q/q.sum(1,keepdims=True)-Y),0).round(4))
-C=p[:9].reshape(3,3); n=np.linalg.solve(C,np.ones(3)); Mx=C*n[None]; Mx/=Mx.sum(1,keepdims=True); wall=A[int(h*.3):int(h*.35),int(w*.4):int(w*.6)].mean((0,1)); print('neutral',(n/n[1]).round(3),'wall r/g b/g',(wall/wall[1]).round(3),'\nM',Mx.round(3),'\nshade',p[9:13].round(3),'offset DN',(p[13:16]*239).round(2)); np.savez(T+'/front.npz',M=Mx,n=n/n[1],shade=p[9:13],wall=wall/wall[1])
+C=p[:9].reshape(3,3); n=np.linalg.solve(C,np.ones(3)); Mx=C*n[None]; Mx/=Mx.sum(1,keepdims=True); wall=A[int(h*.3):int(h*.35),int(w*.4):int(w*.6)].mean((0,1)); print('neutral',(n/n[1]).round(3),'wall r/g b/g',(wall/wall[1]).round(3),'\nM',Mx.round(3),'\nshade',p[9:13].round(3),'offset DN',(p[13:16]*239).round(2))
+# Colours alone leave the matrix free to make brightness of twice the green less the whole of the blue: three times the noise, and it passes for texture. So once
+# more, neutral point and shading as found, with a price on the noise that reaches the brightness. The colours hardly notice.
+n=n/n[1]; Z=(X-p[13:16])*np.exp(np.c_[p[9]*r2+p[10]*r2**2,0*r2,p[11]*r2+p[12]*r2**2])/n; full=lambda t: np.c_[t.reshape(3,2),1-t.reshape(3,2).sum(1)]
+def chroma(M): q=np.maximum(Z@M.T,1e-5); return q/q.sum(1,keepdims=True)-Y
+noise=lambda M: np.sqrt(((Yw@M)**2/n**2).sum()); say=lambda t,M: print(t,'chroma err',np.median(np.linalg.norm(chroma(M),axis=1)).round(4),'noise in the brightness, plain green being 1:',noise(M).round(2)); say('before:',Mx)
+Mx=full(least_squares(lambda t:np.r_[(chroma(full(t))*40*wt).ravel(),220*(Yw@full(t))/n,66*(full(t)/n).ravel()],Mx[:,:2].ravel(),loss='soft_l1').x); say('after:',Mx); print(Mx.round(3))
+np.savez(T+'/front.npz',M=Mx,n=n,shade=p[9:13],wall=wall/wall[1])
