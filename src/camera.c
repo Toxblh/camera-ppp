@@ -528,12 +528,12 @@ static void submit(Shot *s)
 typedef struct { char *path; PppDrafted fn; gpointer data; } Told;
 static gboolean draft_done(gpointer p) { Told *t = p; t->fn(t->path, t->data); g_free(t->path); g_free(t); return G_SOURCE_REMOVE; }
 /* The burst, its short frames and the draft may come on three threads: whoever is last hands the shot over. So the frames stay whole
- * while the draft is made of them, and a draft is never later than the photo. A shot that was broken off leaves nothing. */
+ * while the draft is made of them, and a draft is never later than the photo. Of a shot that was broken off the draft remains, as a plain photo. */
 static void part_done(Shot *s)
 {
 	if (!g_atomic_int_dec_and_test(&s->parts)) return;
 	if (!s->error) { if (s->drafted && s->tell) { Told *t = g_new(Told, 1); *t = (Told) { g_strdup(s->path), s->tell, s->tell_data }; g_idle_add(draft_done, t); } submit(s); return; }
-	for (int i = 0; i < s->n + s->nshort; i++) g_free(s->f[i]); g_free(s->seen); g_free(s->pat); if (s->drafted) unlink(s->path); g_idle_add(finished, s);
+	for (int i = 0; i < s->n + s->nshort; i++) g_free(s->f[i]); g_free(s->seen); g_free(s->pat); unmark(s); g_idle_add(finished, s);
 }
 /* The burst is there; now a few frames of less light for what is burnt out in it. Less gain first, that holds more light a
  * pixel; then less time, in whole 10 ms steps where lamps could flicker. With the lock held. */

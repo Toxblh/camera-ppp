@@ -806,7 +806,7 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 				toasts.add_toast (new Adw.Toast (error));
 			if (FileUtils.test (p, FileTest.EXISTS)) /* after a failure: the draft */
 				show_last.begin (p);
-			else if (p == last_path) { /* deleted in the gallery before it was ready, or broken off */
+			else if (p == last_path) { /* deleted in the gallery before it was ready, or broken off before there was one */
 				last_path = null;
 				last.sensitive = false;
 				thumb.custom_image = null;
