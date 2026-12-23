@@ -44,6 +44,8 @@ Gyro *gyro_open(void)
 		g_autofree char *dir = g_build_filename("/sys/bus/iio/devices", n, NULL), *scale = get(dir, "in_anglvel_scale"); if (!scale) continue;
 		Gyro *g = g_new0(Gyro, 1); g->dir = g_steal_pointer(&dir); g->scale = g_ascii_strtod(scale, NULL); g->fd = g->stop[0] = g->stop[1] = -1; g_mutex_init(&g->lock);
 		g_autofree char *dev = g_build_filename("/dev", n, NULL), *on = get(g->dir, "buffer/enable"), *rate = g_strdup_printf("%d", RATE), *batch = g_strdup_printf("%d", BATCH), *name = get(g->dir, "name"), *trigger = g_strdup_printf("%s-dev%s", name ? name : "", n + strcspn(n, "0123456789"));
+		/* a camera that was killed leaves the buffer on, and screen rotation without an answer; the device opens only for one at a time, so then nobody reads it */
+		if (!g_strcmp0(on, "1")) { const int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC); if (fd >= 0) { if (put(g, "buffer/enable", "0")) on[0] = '0'; close(fd); } }
 		if (g_strcmp0(on, "0")) { g_message("gyroscope: %s", on ? "in use by another program" : "no buffer"); gyro_close(g); return NULL; }
 		gboolean ok = put(g, "current_timestamp_clock", "boottime") && put(g, "sampling_frequency", rate) && put(g, "trigger/current_trigger", trigger);
 		static const char *off[] = { "accel_x", "accel_y", "accel_z", "temp" }, *use[] = { "anglvel_x", "anglvel_y", "anglvel_z" }; char f[64];
