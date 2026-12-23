@@ -813,7 +813,7 @@ static void merge_tile(int task, void *p)
 					if (sy >= H) break;
 					uint16_t *o = j->mrg[c]+sy*W+ox+x*step;
 					for (int k = 0; k < 8 && ox+(x+2*k)*step < W; k++)
-						o[2*k*step] = mul*(acc.sum[y][x][c][i][k]+dark)+.5f;
+						o[2*k*step] = MAX(mul*(acc.sum[y][x][c][i][k]+dark)+.5f,0.f);
 				}
 			}
 		}
