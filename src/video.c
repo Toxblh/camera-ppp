@@ -25,7 +25,6 @@
 #define NP 3
 #define ROWS 9                   /* the camera's pose is known at so many heights of the canvas */
 #define GYRO_LATE 5500           /* us: the gyroscope's own filter; measured with both cameras, at 20 and 30 ms of exposure */
-#define SLOW 2                   /* frames: slower than this the picture is right, faster the gyroscope */
 #define META V4L2_BUF_TYPE_META_OUTPUT
 #define K_TONE 1.5f              /* raw value 1/K_TONE is display white */
 
@@ -38,7 +37,7 @@ struct Video {
 	float path[HIST][3], soft[3]; gint64 stamp[HIST]; guint n; float rho; int level; float left_over; /* of the noise, for the film filter */
 	/* the gyroscope, while filming: how the phone had turned at the middle of a frame (when), averaged over its rows as the picture's
 	 * measure is, for the frames gy0..gy1; the rest is what the picture saw besides; cam: path with both */
-	Gyro *gyro; gint64 boot, when[HIST]; float turn[HIST][3], rest[HIST][3], cam[HIST][3], drift[3], away, trust, was[2][2], kk[2], bb[2], ee[2]; guint gy0, gy1, guided; int agreed; float hold[4]; gboolean steered;
+	Gyro *gyro; gint64 boot, when[HIST]; float turn[HIST][3], rest[HIST][3], cam[HIST][3], drift[3], away, trust, was[2][2], kk[2], bb[2], ee[2]; guint gy0, gy1, guided; int agreed; float hold[4]; gboolean steered; float blocks;
 	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo; gboolean stopping; GAsyncQueue *jobs; struct Encoder *enc; GThread *filmer, *film_thread;
 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
 	guint8 lin[256]; float linf[256];
@@ -189,7 +188,7 @@ static void steady(PppCamera *c, const guint8 *y, int stride)
 	guint n = ++v->n; float d[3] = { 0 }, up = 0, g0[3], g[3]; v->when[n % HIST] = c->last * 1000 + v->boot - (gint64) ((c->line_us * c->h + c->us) / 2 - GYRO_LATE) * 1000;
 	const gboolean known = v->pvalid && turned(c, v->when[(n - 1) % HIST], g0) && turned(c, v->when[n % HIST], g); if (known) for (int a = 0; a < 3; a++) { g[a] -= g0[a]; if (!v->steered) v->drift[a] = v->vel[a] - g[a]; v->vel[a] = g[a] + v->drift[a]; } v->steered |= known;
 	if (v->pvalid) {
-		const int seen = steady_motion(p4, p8, q4, q8, W4, H4, v->vel, known, d); if (known && seen) agree(v, d, g);
+		const int seen = steady_motion(p4, p8, q4, q8, W4, H4, v->vel, known, d); v->blocks += .1f * (seen - v->blocks); if (known && seen) agree(v, d, g);
 		/* the picture jumps in a phone that hardly turns: somebody walks by, close. Believed only when it stays. A phone that is carried
 		 * about turns too, there the picture is right */
 		if (known && seen) { if (hypotf(d[0] - v->vel[0], d[1] - v->vel[1]) > 8 + v->away && hypotf(g[0], g[1]) < 8) { v->away++; memcpy(d, v->vel, sizeof d); } else { for (int a = 0; a < 3; a++) v->drift[a] += (v->away ? 1 : .3f) * (d[a] - v->vel[a]); v->away = 0; } }
@@ -221,9 +220,12 @@ static void fuse(PppCamera *c, guint first)
 		if (k == ROWS) memcpy(v->turn[m % HIST], s, sizeof s); else if (v->n - m > 6) v->gy0 = m + 1; else break; /* it is late, or was not there */
 		v->gy1 = m;
 	}
+	/* slower than so many frames the picture is right, faster the gyroscope. In good light both are equally good at 6 Hz: a hand
+	 * shifts the phone as well as it turns it. Where the picture finds little to hold on to it errs more, up to 3 frames */
+	const float slow = CLAMP(40 / (v->blocks + 1), 1, 3);
 	for (guint m = first; m <= v->n; m++) {
 		const float *p = v->path[m % HIST], *t = v->turn[m % HIST]; float *r = v->rest[m % HIST], *o = v->cam[m % HIST]; memcpy(o, p, sizeof v->cam[0]); if (v->trust <= 0 || m < v->gy0 || m > v->gy1) continue;
-		steady_rest((const float (*)[3]) v->path, (const float (*)[3]) v->turn, HIST, m, MAX(first, v->gy0), v->gy1, SLOW, r); for (int a = 0; a < 3; a++) o[a] += v->trust * (t[a] + r[a] - p[a]);
+		steady_rest((const float (*)[3]) v->path, (const float (*)[3]) v->turn, HIST, m, MAX(first, v->gy0), v->gy1, slow, r); for (int a = 0; a < 3; a++) o[a] += v->trust * (t[a] + r[a] - p[a]);
 	}
 }
 /* the same as warp for a frame that the gyroscope has seen: the true pose of every row */

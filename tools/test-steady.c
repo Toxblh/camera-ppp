@@ -14,6 +14,6 @@ int main(int c, char **v)
 			steady_motion(q[!(n & 1)][0], q[!(n & 1)][1], a, b, W, H, vel, gy != NULL, d); if (gy) for (int k = 0; k < 3; k++) rest[0][k] = rs[k] + .3f * (d[k] - vel[k]); memcpy(vel, d, sizeof d); for (int k = 0; k < 3; k++) path[n][k] = path[n-1][k] + d[k]; } n++;
 	}
 	float lim[3] = { atof(v[4]), atof(v[5]), atof(v[6]) }, sg = atof(v[7]); float h[4] = { 0 };
-	for (int i = 0; i < n; i++) { memcpy(cam[i], path[i], sizeof *cam); if (gy) { steady_rest((const float (*)[3]) path, (const float (*)[3]) turn, 4096, i, 0, n - 1, 2, rest[i]); for (int k = 0; k < 3; k++) cam[i][k] = turn[i][k] + rest[i][k]; } }
+	for (int i = 0; i < n; i++) { memcpy(cam[i], path[i], sizeof *cam); if (gy) { steady_rest((const float (*)[3]) path, (const float (*)[3]) turn, 4096, i, 0, n - 1, 1, rest[i]); for (int k = 0; k < 3; k++) cam[i][k] = turn[i][k] + rest[i][k]; } }
 	for (int i = 0; i < n; i++) { float S[3]; int last = i + 12 < n ? i + 12 : n - 1; steady_smooth((const float (*)[3]) cam, 4096, i, i > 45 ? i - 45 : 0, last, 12, sg, lim, h, S); printf("%f %f %f %f %f %f", cam[i][0], cam[i][1], cam[i][2], S[0], S[1], S[2]); for (int r = 0; r < 27; r++) printf(" %f", gy ? at[i][r / 3][r % 3] + rest[i][r % 3] : 0); puts(""); } return 0;
 }
