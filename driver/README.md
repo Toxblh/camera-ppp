@@ -49,16 +49,18 @@ as the phone cannot do more; they also add the reset line and the supply of the 
 - 2104x1560 does not fit into 1/60 s at this clock (57.5 a second), hence 80 rows less. 2000x1128 is Samsung's window, a fallback: it saves the ISP
   a quarter of the pixels but leaves the stabiliser hardly any room up and down. Samsung's 2000x1500 has nothing over 2104x1480.
 - In the present full size mode the driver states 508.8 Mpixel/s while the sensor runs at 489.6: every row and every exposure is 3.9 % longer than
-  programs think ("10 ms" is 10.4). Left as it is here. The new modes state the true rate.
+  programs think ("10 ms" is 10.4; measured: 34455 us a frame, 10.931 us a row, the driver says 10.519). Left as it is here. The new modes state the true rate.
 - The new modes are not in the list of sizes: only a program that asks for exactly this size gets them, others see what they saw before.
 - Slower than 60: longer pause (`V4L2_CID_VBLANK`), 1568 for 30 a second. The rows are still read twice as fast.
 
 Build, on the phone, without root: `driver/imx258/build.sh` (fetches two files that ALT's `kernel-headers` lack from kernel.org).
 
-Try for one session, as root, with no camera program open:
+Try for one session, with no camera program open. wireplumber keeps the camera nodes open, so it has to stop for a moment, and sound with it:
 
-    rmmod rockchip_isp1 && rmmod imx258 && insmod driver/imx258/imx258.ko; modprobe rockchip_isp1; dmesg | tail
+    systemctl --user stop wireplumber
+    sudo sh -c 'rmmod rockchip_isp1 && rmmod imx258 && insmod driver/imx258/imx258.ko; modprobe rockchip_isp1; dmesg | tail'
+    systemctl --user start wireplumber
 
-Back: the same with `modprobe imx258` in place of `insmod ...`, or just restart. If `rmmod` says "in use", something holds a camera node; nothing has
-changed then. To keep it: copy to `/lib/modules/$(uname -r)/updates/luch/`, `depmod -a`, restart; delete and `depmod -a` to go back. To be built
+Back: the same with `modprobe imx258` in place of `insmod ...`, or just restart. If `rmmod` says "in use", something still holds a camera node;
+nothing has changed then. To keep it: copy to `/lib/modules/$(uname -r)/updates/luch/`, `depmod -a`, restart; delete and `depmod -a` to go back. To be built
 again for every new kernel, from the driver of that kernel.
