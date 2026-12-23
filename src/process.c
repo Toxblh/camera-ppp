@@ -1067,6 +1067,16 @@ static void chroma(const Job *j, int a0, int b0, float *C[3], const float *X, in
 	}
 }
 
+/* (1 2 1)/4 both ways between pixels a step apart */
+static void binomial(const float *restrict in, float *restrict out, int w, int h, int margin, int step)
+{
+	const int r = step*w;
+	for (int y = margin; y < h-margin; y++) for (int x = margin; x < w-margin; x++) {
+		const float *q = in+y*w+x;
+		out[y*w+x] = (4*q[0]+2*(q[-step]+q[step]+q[r]+q[-r])+q[-r-step]+q[-r+step]+q[r-step]+q[r+step])*(1.f/16);
+	}
+}
+
 static void finish_strip(int s, void *p)
 {
 #ifdef PROF
@@ -1095,12 +1105,14 @@ static void finish_strip(int s, void *p)
 	float model = j->shot*j->norm*SCALE;
 	float n2 = LUMA_N*model*j->spread;
 	float unit_read = j->read*j->norm*SCALE/j->shot;
+	/* Four pixels of the finer grid share each sample: their grain is coarser, and the windows below see fewer independent ones. */
+	const float seen = n2*(j->fine ? 2.5f : 1.f);
 	int radius = 3;
 	box_small(Y,A,w,h,radius,T);
 	for (size_t i = 0; i < n; i++) S[i] = Y[i]*Y[i];
 	box_small(S,B,w,h,radius,T);
 	for (size_t i = 0; i < n; i++) {
-		float v = n2*local_noise(j, a0 + (int) (i / w), b0 + (int) (i % w))*(A[i]+.01f+READ_SEEN*unit_read), texture = MAX(B[i]-A[i]*A[i]-2.5f*v,0.f);
+		float v = seen*local_noise(j, a0 + (int) (i / w), b0 + (int) (i % w))*(A[i]+.01f+READ_SEEN*unit_read), texture = MAX(B[i]-A[i]*A[i]-2.5f*v,0.f);
 		S[i] = texture / (texture+1.4f*v);
 		B[i] = A[i]*(1-S[i]);
 	}
@@ -1118,7 +1130,7 @@ static void finish_strip(int s, void *p)
 		int up = y ? -w : 0, dn = y < h-1 ? w : 0;
 		for (int x = 0; x < w; x++) {
 			int i = y*w+x;
-			float m = (T[i+up]+T[i]+T[i+dn])*(1.f/9), v = n2*local_noise(j, a0+y, b0+x)*(A[i]+extra);
+			float m = (T[i+up]+T[i]+T[i+dn])*(1.f/9), v = seen*local_noise(j, a0+y, b0+x)*(A[i]+extra);
 			float texture = MAX((B[i+up]+B[i]+B[i+dn])*(1.f/9)-m*m-2*v,0.f);
 			float near = m+texture/(texture+v)*(Y[i]-m);
 			X[i] = MAX(X[i]+E[i]*near,1e-4f);
@@ -1128,20 +1140,21 @@ static void finish_strip(int s, void *p)
 	MARK(1);
 	chroma(j,a0,b0,C,X,w,h,n2,model,Y,B,E,T);
 	MARK(2);
-	/* Steepen edges and lift texture with the Laplacian of a 3x3 binomial:
-	 * it peaks near a quarter cycle and is zero at the mosaic frequencies.
-	 * Never create a new maximum or minimum on either side of a step, go
-	 * easy on steps that are strong already, and at high gain. */
-	for (int y = 1; y < h-1; y++) for (int x = 1; x < w-1; x++) {
-		const float *q = X+y*w+x;
-		T[y*w+x] = (4*q[0]+2*(q[-1]+q[1]+q[w]+q[-w])+q[-w-1]+q[-w+1]+q[w-1]+q[w+1])*(1.f/16);
-	}
-	for (int y = 2; y < h-2; y++) for (int x = 2; x < w-2; x++) {
-		int i = y*w+x; const float *q = X+i, *t = T+i;
-		float lo = MIN(MIN(q[-1],q[1]),MIN(q[w],q[-w])), hi = MAX(MAX(q[-1],q[1]),MAX(q[w],q[-w]));
-		float d = t[0]-.25f*(t[-1]+t[1]+t[w]+t[-w]);
-		float limit = CLAMP(1.6f - 2.f*(hi-lo)/(q[0]+0.12f),.15f,1.f);
-		B[i] = CLAMP(q[0]+limit/(1.f+0.25f*j->shot)*5.f*S[i]*d, MIN(lo,q[0]), MAX(hi,q[0]));
+	/* Undo the softness of lens and merge with the Laplacian of a 3x3
+	 * binomial: it peaks near a quarter cycle and is zero at the mosaic
+	 * frequencies. The lens passes .5 there (slanted edges, raw green), the
+	 * merge .3. On the finer grid blur and mosaic are twice as wide, and so
+	 * is the filter. Hair and strokes may pass their neighbours by up to a
+	 * fifth of the local contrast, the less the stronger it is: at a step of
+	 * 10:1 that would be a rim. */
+	const int step = 1+j->fine, row = step*w; const float sharp = (j->fine ? 6.f : 5.f)/(1.f+0.25f*j->shot), *soft = T;
+	binomial(X,T,w,h,1,1);
+	if (j->fine) { binomial(T,A,w,h,3,2); soft = A; }
+	for (int y = 5; y < h-5; y++) for (int x = 5; x < w-5; x++) {
+		int i = y*w+x; const float *q = X+i, *t = soft+i;
+		float lo = MIN(MIN(MIN(q[-step],q[step]),MIN(q[row],q[-row])),q[0]), hi = MAX(MAX(MAX(q[-step],q[step]),MAX(q[row],q[-row])),q[0]);
+		float d = t[0]-.25f*(t[-step]+t[step]+t[row]+t[-row]), k = lo/hi, over = .2f*(hi-lo)*k*k;
+		B[i] = CLAMP(q[0]+sharp*S[i]*d, lo-over, hi+over);
 	}
 	MARK(3);
 	/* tone */
