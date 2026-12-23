@@ -170,7 +170,7 @@ static void meter(PppCamera *c, Buf *b)
 
 /* ---- focus ---- */
 /* the lens is at rest in the second frame after a short move and in the third after a long one (tools/af.c) */
-void ppp_lens(PppCamera *c, int pos) { int was = c->fpos; c->fpos = CLAMP(pos, FOCUS_MIN, FOCUS_MAX); if (c->lfd >= 0) ppp_set_ctrl(c->lfd, V4L2_CID_FOCUS_ABSOLUTE, c->fpos); c->fwait = abs(c->fpos - was) < 80 ? 1 : 2; }
+void ppp_lens(PppCamera *c, int pos) { int was = c->fpos; c->fpos = CLAMP(pos, FOCUS_MIN, FOCUS_MAX); if (c->lfd >= 0) ppp_set_ctrl(c->lfd, V4L2_CID_FOCUS_ABSOLUTE, c->fpos); c->lens_at = g_get_monotonic_time(); c->fwait = abs(c->fpos - was) < 80 ? 1 : 2; }
 
 /* Each phase pixel sees one half of the lens. Out of focus the two halves are
  * shifted against the normal green pixels in opposite directions; find the
@@ -210,7 +210,7 @@ static float contrast(PppCamera *c, const Buf *b)
 static gboolean phase(PppCamera *c, const Buf *b, float cx, float cy, float *shift, float *conf) { return phase_in(c, b, cx, cy, 1, shift, conf) || phase_in(c, b, cx, cy, 2, shift, conf); }
 static void focus_step(PppCamera *c, const Buf *b)
 {
-	const gboolean moving = c->fwait > 0; if (moving) c->fwait--; /* counted down in any case: a long shot begun while the lens moved used to wait for it forever */
+	const gboolean moving = c->fwait > 0; if (moving && c->last > c->lens_at) c->fwait--; /* counted down in any case: a long shot begun while the lens moved used to wait for it forever */
 	if (c->lfd < 0 || (c->want && (c->want->n || (c->want->fixed && c->want->then_us <= 0)))) return;
 	if (c->tapped && g_get_monotonic_time() > c->tap_until && c->fstate != PPP_FOCUS_SEEKING) { c->tapped = FALSE; c->roix = c->roiy = .5f; }
 	if (moving) return;
@@ -545,7 +545,7 @@ static gpointer run(gpointer p)
 		Buf *q = &c->b[b.index]; if (b.flags & V4L2_BUF_FLAG_ERROR) { queue(c, b.index); continue; }
 		g_mutex_lock(&c->lock);
 		gint64 t = ppp_stamp(&b); double ms = c->last ? (t - c->last) / 1e3 : 0; if (c->last && t > c->last) c->fps += .1 * (1e6 / (t - c->last) - c->fps); c->last = t;
-		/* frames that were waiting before the change do not count (front: they come faster than they are copied) */ if (c->settle && (!c->m->front || t > c->set_at) && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; }
+		/* Frames that were waiting before the change do not count: with a photo being developed they pile up, and a night shot took old ones for new. */ if (c->settle && t > c->set_at && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; }
 		q->us = c->us; q->gain = c->gain; q->focus = c->fpos; q->steady = !c->settle && !c->fwait; q->seq = ++c->seq;
 		Shot *w = c->want;
 		if (w) { if (c->settle || c->fwait || (!w->n && c->fstate == PPP_FOCUS_SEEKING && g_get_monotonic_time() - w->t0 < (c->sweep ? 2000000 : 900000))) w = NULL; else if (w->then_us > 0) { ppp_expose(c, w->then_us, w->then_gain); w->then_us = 0; c->sweep = 0; c->wskip = 2; w = NULL; } else if (c->wskip) { c->wskip--; w = NULL; } }

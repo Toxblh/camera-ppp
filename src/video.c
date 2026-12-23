@@ -346,7 +346,7 @@ gpointer ppp_video_run(gpointer p)
 		if (ioctl(c->vfd, VIDIOC_DQBUF, &b)) { if (errno == EAGAIN || errno == EINTR) continue; g_mutex_lock(&c->lock); c->failure = g_strdup_printf("Ошибка камеры: %s", g_strerror(errno)); g_mutex_unlock(&c->lock); break; }
 		if (b.flags & V4L2_BUF_FLAG_ERROR) { give(c, b.index); continue; }
 		const guint8 *y = v->b[b.index].map; g_mutex_lock(&c->lock); c->seq++; gint64 t = ppp_stamp(&b); if (c->last && t > c->last) c->fps += .1 * (1e6 / (t - c->last) - c->fps); c->last = t;
-		if (c->settle && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; }
+		if (c->settle && c->last > c->set_at && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; }
 		if (v->dump && !c->settle && !v->left && !v->wait) { size_t z = (size_t) c->stride * c->m->sh * 3 / 2; v->shot[v->dumped] = g_malloc(z); memcpy(v->shot[v->dumped], y, z); if (++v->dumped == v->dump) v->dump = 0; }
 		if (v->sum) { /* everything stays frozen meanwhile; the middle half of the frame is added up */
 			if (v->skip) v->skip--; else {
