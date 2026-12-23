@@ -1,0 +1,8 @@
+# what the kernel build leaves behind
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+modules.order
+Module.symvers

@@ -29,6 +29,7 @@
 #define IMX258_VTS_30FPS		0x0c50
 #define IMX258_VTS_30FPS_2K		0x0638
 #define IMX258_VTS_30FPS_VGA		0x034c
+#define IMX258_VTS_60FPS		0x05f4
 #define IMX258_VTS_MAX			65525
 
 /* HBLANK control - read only */
@@ -167,6 +168,8 @@ struct imx258_mode {
 
 	/* Index of Link frequency config to be used */
 	u32 link_freq_index;
+	/* Pixel rate, if it is not the one that belongs to the link frequency */
+	u64 pixel_rate;
 	/* Default register values */
 	struct imx258_reg_list reg_list;
 
@@ -428,6 +431,34 @@ static const struct cci_reg_sequence mode_1048_780_regs[] = {
 	{IMX258_REG_Y_OUT_SIZE, 780},
 };
 
+/* As above without 40 rows at the top and the bottom, to fit into 1/60 s */
+static const struct cci_reg_sequence mode_2104_1480_regs[] = {
+	{IMX258_REG_Y_ADD_STA, 80},
+	{IMX258_REG_Y_ADD_END, 3039},
+	{IMX258_REG_BINNING_MODE, 1},
+	{IMX258_REG_BINNING_TYPE_V, 0x12},
+	{IMX258_REG_SCALE_MODE, 1},
+	{IMX258_REG_SCALE_M, 32},
+	{IMX258_REG_DIG_CROP_IMAGE_HEIGHT, 1480},
+	{IMX258_REG_X_OUT_SIZE, 2104},
+	{IMX258_REG_Y_OUT_SIZE, 1480},
+};
+
+/* 16:9, 4000 of the 4208 columns: the window of Samsung's 2000x1128 at 60 */
+static const struct cci_reg_sequence mode_2000_1128_regs[] = {
+	{IMX258_REG_Y_ADD_STA, 432},
+	{IMX258_REG_Y_ADD_END, 2687},
+	{IMX258_REG_BINNING_MODE, 1},
+	{IMX258_REG_BINNING_TYPE_V, 0x12},
+	{IMX258_REG_SCALE_MODE, 1},
+	{IMX258_REG_SCALE_M, 32},
+	{IMX258_REG_DIG_CROP_X_OFFSET, 102},
+	{IMX258_REG_DIG_CROP_IMAGE_WIDTH, 4002},
+	{IMX258_REG_DIG_CROP_IMAGE_HEIGHT, 1128},
+	{IMX258_REG_X_OUT_SIZE, 2000},
+	{IMX258_REG_Y_OUT_SIZE, 1128},
+};
+
 struct imx258_variant_cfg {
 	const struct cci_reg_sequence *regs;
 	unsigned int num_regs;
@@ -642,6 +673,54 @@ static const struct imx258_mode supported_modes[] = {
 			.top = IMX258_PIXEL_ARRAY_TOP,
 			.width = 4208,
 			.height = 3120,
+		},
+	},
+};
+
+/*
+ * Binned modes at 60 frames a second, for a 24 MHz clock and 4 lanes. As in
+ * Samsung's kernel (is-cis-imx258-setA.h, GPL-2.0) they are the binned mode
+ * above with the pixel clock of the full size: 24 MHz / 4 * 204 / (5 * 2) * 4.
+ * The other modes go by the link frequency in the device tree, 4 % more than
+ * mipi_1224mbps_24mhz_4l really sets; these state the true rate.
+ *
+ * They are not enumerated: only who asks for their exact size gets them.
+ */
+static const struct imx258_mode fast_modes[] = {
+	{
+		.width = 2104,
+		.height = 1480,
+		.vts_def = IMX258_VTS_60FPS,
+		.vts_min = IMX258_VTS_60FPS,
+		.reg_list = {
+			.num_of_regs = ARRAY_SIZE(mode_2104_1480_regs),
+			.regs = mode_2104_1480_regs,
+		},
+		.link_freq_index = IMX258_LINK_FREQ_1267MBPS,
+		.pixel_rate = 489600000,
+		.crop = {
+			.left = IMX258_PIXEL_ARRAY_LEFT,
+			.top = IMX258_PIXEL_ARRAY_TOP + 80,
+			.width = 4208,
+			.height = 2960,
+		},
+	},
+	{
+		.width = 2000,
+		.height = 1128,
+		.vts_def = IMX258_VTS_60FPS,
+		.vts_min = IMX258_VTS_60FPS,
+		.reg_list = {
+			.num_of_regs = ARRAY_SIZE(mode_2000_1128_regs),
+			.regs = mode_2000_1128_regs,
+		},
+		.link_freq_index = IMX258_LINK_FREQ_1267MBPS,
+		.pixel_rate = 489600000,
+		.crop = {
+			.left = IMX258_PIXEL_ARRAY_LEFT + 102,
+			.top = IMX258_PIXEL_ARRAY_TOP + 432,
+			.width = 4000,
+			.height = 2256,
 		},
 	},
 };
@@ -916,6 +995,7 @@ static int imx258_set_pad_format(struct v4l2_subdev *sd,
 	s64 h_blank;
 	s64 pixel_rate;
 	s64 link_freq;
+	unsigned int i;
 
 	mutex_lock(&imx258->mutex);
 
@@ -924,6 +1004,12 @@ static int imx258_set_pad_format(struct v4l2_subdev *sd,
 	mode = v4l2_find_nearest_size(supported_modes,
 		ARRAY_SIZE(supported_modes), width, height,
 		fmt->format.width, fmt->format.height);
+	if (imx258->link_freq_configs == link_freq_configs_24 &&
+	    imx258->lane_mode_idx == IMX258_4_LANE_MODE)
+		for (i = 0; i < ARRAY_SIZE(fast_modes); i++)
+			if (fast_modes[i].width == fmt->format.width &&
+			    fast_modes[i].height == fmt->format.height)
+				mode = &fast_modes[i];
 	imx258_update_pad_format(imx258, mode, fmt);
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 		framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
@@ -937,7 +1023,8 @@ static int imx258_set_pad_format(struct v4l2_subdev *sd,
 			&imx258->link_freq_configs[mode->link_freq_index];
 
 		link_cfg = &link_freq_cfgs->link_cfg[imx258->lane_mode_idx];
-		pixel_rate = link_freq_to_pixel_rate(link_freq, link_cfg);
+		pixel_rate = mode->pixel_rate ? mode->pixel_rate :
+			link_freq_to_pixel_rate(link_freq, link_cfg);
 		__v4l2_ctrl_modify_range(imx258->pixel_rate, pixel_rate,
 					 pixel_rate, 1, pixel_rate);
 		/* Update limits and set FPS to default */
