@@ -687,9 +687,8 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 	}
 	if (c->video || c->failure || c->want || !c->nheld) { s->error = g_strdup(c->failure ? c->failure : "Камера ещё занята предыдущим снимком"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
 	/* In the dark an ordinary photo is taken the night way: a second or two of light instead of a quarter. Nothing else, no
-	 * filter and no network, came close on the yard at night. Not for zoom. With the front camera too, in shorter frames: a face is never quite still. */
-	gboolean face = FALSE;
-	if (mode == PPP_MODE_PHOTO && s->zoom < 1.95 && c->tev > 150000) { mode = PPP_MODE_NIGHT; face = c->m->front; g_message("dark: taken as a night photo"); }
+	 * filter and no network, came close on the yard at night. Not for zoom. With the front camera too. */
+	if (mode == PPP_MODE_PHOTO && s->zoom < 1.95 && c->tev > 150000) { mode = PPP_MODE_NIGHT; g_message("dark: taken as a night photo"); }
 	s->mb = mode == PPP_MODE_ASTRO ? 220 : ((mode == PPP_MODE_PHOTO ? s->zoom >= 1.95 ? HOLD : BURST : 20) + s->shorts) * ((c->m->eng->w * c->m->eng->h) >> 19);
 	if (g_atomic_int_add(&pending_mb, s->mb) + s->mb > 1300) { s->error = g_strdup("Очередь снимков полна, подождите немного"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
 	/* stars need a dark sky: a lit yard comes out better as a tripod shot */
@@ -708,7 +707,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 	}
 	if (mode != PPP_MODE_PHOTO) { /* night: more light, still short enough for hands; tripod: low gain, long times */
 		c->saved_us = c->tus; c->saved_gain = c->tgain; float ev = MAX(c->tus * c->tgain, MIN(c->tev, 1920000)), us, gain; /* the viewfinder may be at its limit: tev is what the scene asks for */
-		if (mode == PPP_MODE_TRIPOD) { us = CLAMP(ev / 1.5f, 40.f, 200000.f); s->target = 16; } else { /* about 2.5 px of smear: 120 ms when propped up, 30 ms in a hand, 10 when it follows somebody, as long as the gain suffices */ us = CLAMP(ev / 4, 40.f, CLAMP(2500 / MAX(c->speed, .001f), CLAMP(ceilf(ev / 170000) * 10000, 10000, 30000), face ? 66000 : 120000)); s->target = ev / us > 7 ? 20 : 14; }
+		if (mode == PPP_MODE_TRIPOD) { us = CLAMP(ev / 1.5f, 40.f, 200000.f); s->target = 16; } else { /* about 2.5 px of smear: 120 ms when propped up, 30 ms in a hand, 10 when it follows somebody, as long as the gain suffices. The front camera 40, longer only in the dark: a face is never quite still, a head that drifts 1 cm a second at arm's length makes 2.5 px of it */ us = CLAMP(ev / 4, 40.f, CLAMP(2500 / MAX(c->speed, .001f), CLAMP(ceilf(ev / 170000) * 10000, 10000, 30000), c->m->front ? CLAMP(ev / 12, 40000, 66000) : 120000)); s->target = ev / us > (c->m->front ? 4.9f : 7) ? 20 : 14; }
 		if (us > 10000) us = floorf(us / 10000) * 10000; /* whole flickers of a lamp */
 		gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); if (c->m->front) { s->deep = TRUE; s->nblack = NBLACK_FRONT; s->push = MAX(gain / DEEP_GAIN, 1); gain = MIN(gain, DEEP_GAIN); } s->fixed = TRUE; c->want = s; c->wskip = 2;
 		g_message("long shot: %.0f us x%.2f, the viewfinder has %.0f us x%.2f and wants %.0f, burnt out %.2f %%, hand %.2f px/ms, focus found %.1f s and %.0f px ago", us, gain, c->tus, c->tgain, c->tev, c->burnt * 100, c->speed, (c->last - c->locked_at) / 1e6, hypotf(c->px - c->lockx, c->py - c->locky));

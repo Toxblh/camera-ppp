@@ -15,4 +15,8 @@ for e in ET.parse(sys.argv[1]).getroot().iter():
 D = os.path.dirname(os.path.abspath(__file__)); a = [q for q in yaml.safe_load(open(D + '/ov8858.yaml'))['algorithms'] if 'LensShadingCorrection' in q][0]['LensShadingCorrection']['sets']
 a = min(a, key=lambda q: abs(q['ct'] - 2856)); c = np.load(D + '/front.npz')['shade']; y, x = np.mgrid[-1:1:17j, -1:1:17j]; r = np.minimum((x * x * 3232**2 + y * y * 2432**2) / (3232**2 + 2432**2), .55).ravel()
 warm = t['3264x2448_A_100']; g = (np.array(a['gr']) + a['gb']) / 2; warm[0] = warm[1] * a['r'] / g * np.exp(c[0] * r + c[1] * r * r); warm[2] = warm[1] * a['b'] / g * np.exp(c[2] * r + c[3] * r * r)
+# What a white wall in lamp light still showed in two shots from the hand (.45 % rms either way): red and blue 1 to 3 % too strong around the middle, a violet
+# ring. By distance from the middle, its slope from side to side left to the lamps.
+at = np.arange(7) * .15; r = np.hypot(x * 3232, y * 2432).ravel() / np.hypot(3232, 2432); ring = [[0, -.46, .2, 1.46, .71, 1.37, 1.53], [0, 1.38, 2.89, 2.99, 1.61, 1.24, 1.46]]
+for k in 0, 1: warm[2 * k] *= np.exp(np.mean(ring[k]) / 100 - np.interp(r, at, ring[k]) / 100)
 np.savez(D + '/front-lens.npz', warm=warm, day=t['3264x2448_D50_100'], matrix=m['D65'])
