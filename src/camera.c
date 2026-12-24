@@ -180,7 +180,7 @@ static void phase_in(PppCamera *c, const Buf *b, float cx, float cy, int big, gb
 {
 	enum { R = SHIFTS / 2, N = SHIFTS }; static const guint8 site[8][3] = { {0,9,0},{0,25,0},{13,2,0},{13,18,0},{16,1,1},{16,17,1},{29,10,1},{29,26,1} };
 	int x0 = CLAMP((int) (cx * c->w) - 420 * big, 32, c->w - 32 - 840 * big), y0 = CLAMP((int) (cy * c->h) - 320 * big, 32, c->h - 32 - 640 * big); x0 &= ~31; y0 &= ~31;
-	typedef struct { float p, g[N], act; int side, part; } S; static S s[8 * 54 * 41]; int n = 0; guint8 r[3][2 * (2 * R + 5)];
+	typedef struct { float p, g[N], m, act; int side, part; } S; static S s[8 * 54 * 41]; int n = 0; guint8 r[3][2 * (2 * R + 5)];
 	for (int k = 0; k < 8; k++) for (int y = y0 + site[k][0] + half * (c->seq & 1) * 32; y < y0 + 640 * big; y += 32 << half) for (int x = x0 + site[k][1]; x < x0 + 840 * big; x += 32) {
 		for (int j = 0; j < 3; j++) memcpy(r[j], b->map + (size_t) (y + j - 1) * c->stride + (size_t) (x - R - 2) * 2, sizeof r[j]);
 #define P(j, o) r[j][2 * ((o) + R + 2)]
@@ -188,12 +188,13 @@ static void phase_in(PppCamera *c, const Buf *b, float cx, float cy, int big, gb
 		S *q = &s[n]; q->side = site[k][2]; q->part = (x / 32 * 3 + y / 32 * 5) % PARTS; q->p = P(1, 0) - c->m->eng->black; float lo = 1e9, hi = 0, m = 0;
 		/* the weights leave the same noise in every column, with less in some those would win in the dark */
 		for (int i = 0; i < N; i++) { const float f = i == R || ((i ^ R) & 1 && abs(i - R) > 1) ? .25f : .3f, v = f * (t[i] + t[i + 2]) + (1 - 2 * f) * t[i + 1] - c->m->eng->black; q->g[i] = v; lo = MIN(lo, v); hi = MAX(hi, v); m += v; }
-		m /= N; if (hi > 232 || m < 1.5f) continue;
+		q->m = m /= N; if (hi > 232 || m < 1.5f) continue;
 		/* contrast against shot noise, which alone makes 2 to 3 */
 		q->act = (hi - lo) / sqrtf(NOISE_FLOOR(c, b->gain) + c->m->eng->noise * b->gain * m); if (q->act < 3) continue; n++;
 	}
 	if (n < 24) return;
-	float sens[2]; for (int d = 0; d < 2; d++) { double a = 0, g = 0; for (int i = 0; i < n; i++) if (s[i].side == d) { a += s[i].p; g += s[i].g[R]; } if (g <= 0) return; sens[d] = a / g; if (sens[d] < .2f || sens[d] > .9f) return; }
+	/* against the mean of all columns: fitted to the middle one, few samples in the dark agreed best with no shift, wherever the lens was */
+	float sens[2]; for (int d = 0; d < 2; d++) { double a = 0, g = 0; for (int i = 0; i < n; i++) if (s[i].side == d) { a += s[i].p; g += s[i].m; } if (g <= 0) return; sens[d] = a / g; if (sens[d] < .2f || sens[d] > .9f) return; }
 	for (int i = 0; i < n; i++) { float w = MIN(s[i].act, 20.f) - 3, v = s[i].p / sens[s[i].side], ns = 1 / (sqrtf(NOISE_FLOOR(c, b->gain) + c->m->eng->noise * b->gain * MAX(v, 1.f)) * 2.2f), *to = part[s[i].part]; for (int k = 0; k < N; k++) { float e = fabsf(v - s[i].g[s[i].side ? N - 1 - k : k]) * ns; to[k] += w * MIN(e, 4.f); } }
 }
 static float bottom(const float *f, int *at)
@@ -213,13 +214,13 @@ static Phase phase_read(const float part[PARTS][SHIFTS])
 }
 /* One frame says little in the dark: add it to the ones before, shifted by what the lens has moved since. In good light it
  * needs nobody. A plain wall inside the small window: look wider. That takes four times as long, so half of the rows in turn
- * while nobody waits, and the lock is open meanwhile, or the shutter would wait for it for seconds. FALSE: lens or place have
- * changed under way, the frame says nothing. */
+ * while nobody waits, and the lock is open meanwhile, or the shutter would wait for it for seconds. FALSE: lens, place or
+ * the shot waited for have changed under way, the frame says nothing. */
 static gboolean phase(PppCamera *c, const Buf *b)
 {
 	for (int w = 0; w < 2; w++) {
-		float now[PARTS][SHIFTS] = { { 0 } }; const gint64 moved = c->lens_at, tap = c->tap_until; const gboolean half = w && c->fstate != PPP_FOCUS_SEEKING;
-		const float x = c->roix, y = c->roiy; g_mutex_unlock(&c->lock); phase_in(c, b, x, y, w + 1, half, now); g_mutex_lock(&c->lock); if (c->lens_at != moved || c->tap_until != tap) return FALSE;
+		float now[PARTS][SHIFTS] = { { 0 } }; const gint64 moved = c->lens_at, tap = c->tap_until; const Shot *const want = c->want; const gboolean half = w && c->fstate != PPP_FOCUS_SEEKING;
+		const float x = c->roix, y = c->roiy; g_mutex_unlock(&c->lock); phase_in(c, b, x, y, w + 1, half, now); g_mutex_lock(&c->lock); if (c->lens_at != moved || c->tap_until != tap || c->want != want) return FALSE;
 		const Phase one = phase_read(now); const float d = (c->fpos - c->phase_at[w]) / PD_STEP, keep = MAX(one.sure, one.here) > 5 || fabsf(d) > 1.5f ? 0 : c->sweep ? 1 : .9f;
 		for (int i = 0; i < PARTS; i++) { float *f = c->phases[w][i]; for (int k = 0; keep > 0 && k < SHIFTS; k++) { float x = CLAMP(k - d, 0, SHIFTS - 1.001f); int j = x; now[i][k] += keep * (f[j] + (x - j) * (f[j + 1] - f[j])); } memcpy(f, now[i], sizeof now[i]); }
 		c->phase_at[w] = c->fpos; c->ph = phase_read(c->phases[w]); if (c->ph.sure > 3 || c->ph.here > 3) { if (!w) memset(c->phases[1], 0, sizeof c->phases[1]); return TRUE; }
@@ -257,7 +258,7 @@ static void focus_step(PppCamera *c, const Buf *b)
 		float d = 0; if (t && t < COUNT - 1) { float a = c->swept[t - 1], e = c->swept[t + 1], g = a - 2 * c->swept[t] + e; if (g < 0) d = .5f * (a - e) / g; }
 		float rough = 0; for (int i = 1; i < COUNT - 1; i++) rough += fabsf(c->swept[i - 1] - 2 * c->swept[i] + c->swept[i + 1]) / (COUNT - 2);
 		/* noise lifts every value and hides the hill: a low one counts too when it is smooth */
-		const float hill = c->swept[t] - lo; gboolean found = hill > .12f * lo || (hill > .04f * lo && hill > 5 * rough); ppp_lens(c, found ? lrintf(FIRST + STEP * (t + d)) : c->fsure ? c->fsure : c->ffrom ? c->ffrom : 240); g_debug("sweep: %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f", c->swept[0] / lo, c->swept[1] / lo, c->swept[2] / lo, c->swept[3] / lo, c->swept[4] / lo, c->swept[5] / lo, c->swept[6] / lo, c->swept[7] / lo); c->sweep = 0; c->fstate = found ? PPP_FOCUS_LOCKED : PPP_FOCUS_FAILED; return;
+		const float hill = c->swept[t] - lo; gboolean found = hill > .12f * lo || (hill > .04f * lo && hill > 5 * rough); ppp_lens(c, found ? lrintf(FIRST + STEP * (t + d)) : c->fsure ? c->fsure : c->ffrom ? c->ffrom : 240); g_debug("sweep: %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f", c->swept[0] / lo, c->swept[1] / lo, c->swept[2] / lo, c->swept[3] / lo, c->swept[4] / lo, c->swept[5] / lo, c->swept[6] / lo, c->swept[7] / lo); c->sweep = 0; c->fstate = found ? PPP_FOCUS_LOCKED : PPP_FOCUS_FAILED; if (found) c->fsure = c->fpos; return;
 	}
 	if (sure || off) {
 		if (sure && fabsf(s) < (c->fiter > 2 ? .3f : c->tapped && !c->fiter ? PD_GOOD : .22f)) { c->fstate = PPP_FOCUS_LOCKED; c->fsure = c->fpos; return; }
