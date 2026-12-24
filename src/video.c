@@ -222,14 +222,14 @@ static float contrast(PppCamera *c, const guint8 *y, int stride)
 }
 /* The film shows every move of the lens, so it glides: off one way, back when it gets worse, over the top and a little down behind
  * it, then home to the middle of the top. dir: which way first */
-static void seek(PppCamera *c, int dir) { Video *v = c->v; v->seek = dir; v->from = c->fpos; v->target = v->nseen = v->steps = v->best = 0; v->back = v->astray = FALSE; c->foff = 0; c->fstate = PPP_FOCUS_SEEKING; }
-void ppp_video_focus(PppCamera *c) { if (c->v && c->lfd >= 0) { c->v->patience = 20; seek(c, c->fpos < 280 ? 1 : -1); } }
+static void seek(PppCamera *c, int dir) { Video *v = c->v; v->seek = dir; v->from = c->fpos; v->target = v->nseen = v->steps = v->best = 0; v->back = v->astray = FALSE; memcpy(v->spot, v->path[v->n % HIST], sizeof v->spot); c->foff = 0; c->fstate = PPP_FOCUS_SEEKING; }
+void ppp_video_focus(PppCamera *c) { if (c->v && c->lfd >= 0) { c->v->patience = 20; c->v->plain = 0; seek(c, c->fpos < 280 ? 1 : -1); } }
 static void focus(PppCamera *c, const guint8 *y, int stride)
 {
 	enum { NEAR = 560, FAR = 120, LEG = 120 };
 	/* a frame shows the lens where it was sent the frame before (tools/film-focus.c), and the average is another one behind */
 	Video *v = c->v; if (c->lfd < 0) return; const int at = v->lens[1] ? v->lens[1] : c->fpos; v->lens[1] = v->lens[0]; v->lens[0] = c->fpos;
-	const float s = contrast(c, y, stride), *P = v->path[v->n % HIST]; const gboolean quick = c->tapped || !v->filmer; v->now += (v->sharp > 0 || v->seek ? .5f : 1) * (s - v->now);
+	const float s = contrast(c, y, stride), *P = v->path[v->n % HIST]; const gboolean quick = c->tapped || !v->filmer; v->now += ((v->seek ? v->nseen : v->sharp > 0) ? .5f : 1) * (s - v->now);
 	if (!v->seek) {
 		if (c->tapped && g_get_monotonic_time() > c->tap_until) { c->tapped = FALSE; c->roix = c->roiy = .5f; v->sharp = 0; return; }
 		if (v->sharp <= 0) { v->sharp = v->now; v->spot[0] = P[0]; v->spot[1] = P[1]; if (v->patience) return; v->astray = TRUE; v->patience = 6; } /* a camera just opened knows nothing of its focus */
@@ -243,15 +243,16 @@ static void focus(PppCamera *c, const guint8 *y, int stride)
 	const int most = quick ? 12 : 5; if (v->target) {
 		const int d = v->target - c->fpos; if (d) { ppp_lens(c, c->fpos + CLAMP(d, -most, most)); return; } if (at != v->target) return;
 		/* found again where it was: look less often, do not pump */
-		v->patience = abs(v->target - v->from) < 15 ? CLAMP(v->patience * 2, 20, 60) : 20; v->seek = 0; v->sharp = 0; c->fstate = PPP_FOCUS_LOCKED; return;
+		v->patience = abs(v->target - v->from) < 15 ? CLAMP(v->patience * 2, 20, 60) : 20; v->seek = 0; v->astray = v->sharp > 0 && v->now < v->best * .8f; /* somebody only walked by: look again */ if (c->fstate != PPP_FOCUS_FAILED) c->fstate = PPP_FOCUS_LOCKED; return;
 	}
+	if (!quick && v->nseen && s > 1.8f * v->seen[v->nseen - 1].s && s > v->best) { seek(c, c->fpos < 280 ? 1 : -1); return; } /* so much no lens does: somebody has gone out of the way */
 	if (v->nseen < 192) { v->seen[v->nseen].s = v->now; v->seen[v->nseen++].at = at; } v->best = MAX(v->best, v->now);
 	const int gone = (at - v->from) * v->seek; const gboolean worse = gone > 0 && v->now < v->best * .85f, dull = !c->tapped && gone > LEG && v->best < v->seen[0].s * 1.15f, end = v->seek > 0 ? c->fpos >= NEAR : c->fpos <= FAR;
 	if (!worse && !dull && !end) { ppp_lens(c, CLAMP(c->fpos + v->seek * MIN(2 + v->steps++ / 2, most), FAR, NEAR)); return; }
 	float sum = 0, mid = 0, low = v->best; int top = 0; for (int i = 0; i < v->nseen; i++) { low = MIN(low, v->seen[i].s); if (v->seen[i].s >= v->best) top = v->seen[i].at; }
 	for (int i = 0; i < v->nseen; i++) if (abs(v->seen[i].at - top) < 40) { const float w = MAX(v->seen[i].s - .8f * v->best, 0); sum += w; mid += w * v->seen[i].at; } /* only this hill: what is behind may be sharp too */
 	if (!v->back && (mid / sum - v->from) * v->seek < 15) { v->back = TRUE; v->seek = -v->seek; v->steps = 0; return; }
-	const gboolean found = low < .85f * v->best; v->target = found ? lrintf(mid / sum) : v->from; if (!found && c->tapped) c->fstate = PPP_FOCUS_FAILED;
+	const gboolean found = low < .85f * v->best; v->target = found ? lrintf(mid / sum) : v->from; v->sharp = found ? v->best : 0; if (!found && c->tapped) c->fstate = PPP_FOCUS_FAILED;
 }
 
 /* Common to viewfinder and film: canvas position of a film pixel, with its row's own camera pose. */
