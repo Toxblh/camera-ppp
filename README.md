@@ -48,7 +48,7 @@ Run Settings, "Калибровка матрицы" once for each camera: the bu
   `process.c` aligns them (tiles, affine plus local flow, sub-pixel), gathers the samples in the
   reference view and develops the result. Night exposes 14 to 20 new frames, Tripod 16 at low gain.
 - **Video**: the hardware ISP develops (`video.c` programs it), a 1920x1080 window moves inside a
-  larger canvas against hand shake, the Hantro H.264 encoder (driven directly, the GPU draws into its buffers) writes 30 fps, sound is AAC.
+  larger canvas against hand shake (measured in the picture, the fast part by the gyroscope), the Hantro H.264 encoder (driven directly, the GPU draws into its buffers) writes 30 fps, sound is AAC.
 - **Front camera in the dark**: 20 frames of 40 ms, up to 60 in the deepest dark, and 20 without light. The sensor sets its black level again after every change of
   exposure, each time a little differently, so the exposure changes by one line with every frame and the mean of the burst counts. Off with it go the sensor's
   fixed pattern (learned from frames without light), stray rows, and bad pixels found in the burst itself. `tools/deep.c` develops one recorded burst with and without each step.
@@ -74,6 +74,8 @@ Set `PPP_HOST=user@phone` first.
 - Burst merge on the GPU (`tools/gpu-bench.c`): 5.6 s against 2.1 s on the CPU. Not worth moving.
 - Stabilisation on synthetic hand shake (`tools/test-steady.py`): shake 2.46 -> 0.71 / 0.65 px
   (standard / strong), rolling shutter wobble 2.24 -> 0.84 / 0.77 px.
+  With the gyroscope, another photo: shake 2.49 -> 0.63 / 0.58 px (0.76 / 0.75 without it; the pan alone leaves 0.63 / 0.59),
+  wobble 2.22 -> 0.49 / 0.31 px (0.66 / 0.56 without it). A selfie waved in the hand, standard: median 0.96 -> 0.63 px.
 - Dark calibration of the rear sensor: 12278 defects, 4138 of the 4159 found earlier in the lab.
 
 ## Not verified or missing

@@ -4,10 +4,14 @@
  * Stabilisation: movement between frames is measured on a grid of blocks (shift and
  * roll). The sensor needs nearly the whole frame time to read its rows, so every row
  * has its own camera position; the GPU undoes it row by row ("jelly") together with
- * the shake and writes the 1920x1080 film frame for the hardware encoder. */
+ * the shake and writes the 1920x1080 film frame for the hardware encoder.
+ *
+ * While filming the gyroscope says how the phone turned, at any moment and in the dark; what it does not feel, the shift of the
+ * phone and its own drift, is slow and comes from the picture. Without it, or when it contradicts the picture, the picture does alone. */
 #include "camera-private.h"
 #include "calib.h"
 #include "steady.h"
+#include "gyro.h"
 #include <linux/rkisp1-config.h>
 #include <sys/statvfs.h>
 #include <gst/gst.h>
@@ -20,6 +24,8 @@
 #define AHEAD 12                 /* frames the film looks into the future: 0.4 s */
 #define HIST 64
 #define NP 3
+#define ROWS 9                   /* the camera's pose is known at so many heights of the canvas */
+#define GYRO_LATE 5500           /* us: the gyroscope's own filter; measured with both cameras, at 20 and 30 ms of exposure */
 #define META V4L2_BUF_TYPE_META_OUTPUT
 #define K_TONE 2.f               /* raw value 1/K_TONE is what the photo calls white; the stop above it rolls off softly, a burnt out lamp is just about white */
 #define BRIGHT .48f              /* raw value the lights of the scene, its 98th percentile, are exposed for: as bright as the photo */
@@ -31,6 +37,9 @@ struct Video {
 	/* camera path: x, y in canvas px, roll in radians; index is the frame number % HIST */
 	float bright[HIST]; /* the same for brightness: log of all that exposure, gain and lamps did to it since the start */
 	float path[HIST][3], soft[3]; gint64 stamp[HIST]; guint n; float rho; int level; float left_over; /* of the noise, for the film filter */
+	/* the gyroscope, while filming: how the phone had turned at the middle of a frame (when), averaged over its rows as the picture's
+	 * measure is, for the frames gy0..gy1; the rest is what the picture saw besides; cam: path with both */
+	Gyro *gyro; gint64 boot; long long when[HIST]; float turn[HIST][3], rest[HIST][3], cam[HIST][3], drift[3], trust, was[2][2], kk[2], bb[2], ee[2]; guint gy0, gy1, guided; int agreed; float hold[4]; gboolean steered; float blocks;
 	guint8 *lum[2][2]; float vel[3]; int fifo[NB], nfifo, lent; /* 1 + the viewfinder's buffer that the film thread returns */ gboolean stopping; gint ending; GAsyncQueue *jobs; struct Encoder *enc; GThread *filmer, *film_thread;
 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
 	guint8 lin[256]; float linf[256];
@@ -129,7 +138,7 @@ gboolean ppp_video_start(PppCamera *c, GError **error)
 }
 
 /* ---- per frame ---- */
-typedef struct { float a[3], b[3], c[3], win[2]; } Warp;       /* camera against film before, at and after the frame; window, canvas px */
+typedef struct { float p[ROWS][3], win[2]; } Warp;             /* camera against film at ROWS heights of the canvas, top to bottom; window, canvas px */
 static const float CROP[3] = { 1, .90f, .80f };                /* part of the canvas that is filmed: off, standard, strong */
 
 /* the sensor's noise at film brightness i, of 255 */
@@ -160,13 +169,35 @@ static float brighter(const Video *v, const guint8 *p, const guint8 *q, int w, i
 	}
 	return sum[0] > 0 ? logf(sum[1] / sum[0]) : 0;
 }
+/* the phone's turning up to the time t (boottime, ns) as movement of the picture: canvas px and roll. 1.12 um: a pixel of either sensor */
+static gboolean turned(const PppCamera *c, gint64 t, float r[3])
+{
+	const Model *m = c->m; const float f = m->focal * 10 / 1.12f * m->sw / m->w, s = m->front ? 1 : -1; float a[3];
+	if (!c->v->gyro || c->v->trust <= 0 || !gyro_angle(c->v->gyro, t, a)) return FALSE; r[0] = -f * a[0]; r[1] = s * f * a[1]; r[2] = s * a[2]; return TRUE;
+}
+/* Does the gyroscope speak of the same movement as the picture? Compared is how the speed changes from frame to frame, so its drift
+ * and the phone's shift do not matter: b by the gyroscope, a by the picture, a = b if all is right. Next to nothing or the opposite over a
+ * second, more than the picture's errors explain, and in a hand, not on a table: other signs or other time than on our phone, it is left alone for this film. */
+static void agree(Video *v, const float d[3], const float g[3], float t)
+{
+	for (int i = 0; i < 2; i++) { const float a = d[i] / t - v->was[0][i], b = g[i] / t - v->was[1][i]; v->was[0][i] = d[i] / t; v->was[1][i] = g[i] / t; if (!v->agreed) continue; v->kk[i] += (a * b - v->kk[i]) / 30; v->bb[i] += (b * b - v->bb[i]) / 30; v->ee[i] += ((a - b) * (a - b) - v->ee[i]) / 30; }
+	if (++v->agreed > 15 && v->trust == 1) for (int i = 0; i < 2; i++) { const float o = v->bb[i] - v->kk[i]; if (v->bb[i] > .1f && v->kk[i] < .25f * v->bb[i] && o * o * 60 > 16 * v->ee[i] * v->bb[i]) { v->trust = .9f; g_message("gyroscope: not what the picture shows (%c: %.2f of %.2f), not used", 'x' + i, v->kk[i], v->bb[i]); break; } }
+}
 /* shift and roll of the picture since the last frame */
 static void steady(PppCamera *c, const guint8 *y, int stride)
 {
 	Video *v = c->v; const int W4 = c->m->sw / 4, H4 = c->m->sh / 4, W8 = W4 / 2, H8 = H4 / 2; guint8 row[4352]; int cur = v->n & 1; guint8 *q4 = v->lum[cur][0], *q8 = v->lum[cur][1], *p4 = v->lum[!cur][0], *p8 = v->lum[!cur][1];
 	for (int j = 0; j < H4; j++) { memcpy(row, y + (size_t) (j * 4 + 1) * stride, W4 * 4); guint8 *o = q4 + j * W4; for (int i = 0; i < W4; i++) o[i] = (row[4 * i] + row[4 * i + 1] + row[4 * i + 2] + row[4 * i + 3] + 2) >> 2; }
 	for (int j = 0; j < H8; j++) { const guint8 *s = q4 + 2 * j * W4, *t = s + W4; guint8 *o = q8 + j * W8; for (int i = 0; i < W8; i++) o[i] = (s[2 * i] + s[2 * i + 1] + t[2 * i] + t[2 * i + 1] + 2) >> 2; }
-	guint n = ++v->n; float d[3] = { 0 }, up = 0; if (v->pvalid) { steady_motion(p4, p8, q4, q8, W4, H4, v->vel, d); leftover(c, p4, q4, W4, H4, d); up = brighter(v, p4, q4, W4, H4, d); }
+	guint n = ++v->n; float d[3] = { 0 }, up = 0, g0[3], g[3]; v->when[n % HIST] = c->last * 1000 + v->boot - (gint64) ((c->line_us * c->h + c->us) / 2 - GYRO_LATE) * 1000;
+	const gboolean known = v->pvalid && turned(c, v->when[(n - 1) % HIST], g0) && turned(c, v->when[n % HIST], g); if (known) for (int a = 0; a < 3; a++) { g[a] -= g0[a]; if (!v->steered) v->drift[a] = v->vel[a] - g[a]; v->vel[a] = g[a] + v->drift[a]; } v->steered |= known;
+	if (v->pvalid) {
+		const int seen = steady_motion(p4, p8, q4, q8, W4, H4, v->vel, known, d); v->blocks += .1f * (seen - v->blocks); if (known && seen) agree(v, d, g, MAX((v->when[n % HIST] - v->when[(n - 1) % HIST]) / 33.3e6f, .3f)); /* a dropped frame doubles the drift */
+		if (known && seen) for (int a = 0; a < 3; a++) v->drift[a] += .3f * (d[a] - v->vel[a]);
+		/* nothing to see: the gyroscope's drift, up to 5 px a frame, must not pass for a movement, so of it only what is quicker than a second */
+		if (known && !seen) for (int a = 0; a < 3; a++) v->drift[a] -= .05f * (g[a] + v->drift[a]);
+		leftover(c, p4, q4, W4, H4, d); up = brighter(v, p4, q4, W4, H4, d);
+	}
 	v->bright[n % HIST] = v->bright[(n - 1) % HIST] + up; if (g_getenv("PPP_LEVELS")) g_message("level %u: %+.4f, exposure %.0f x%.2f, set %.0f x%.2f, settle %d", n, up, c->us, c->gain, c->tus, c->tgain, c->settle); if (g_getenv("PPP_MOTION")) printf("f %" G_GINT64_FORMAT " %.0f %.3f %.3f %.6f\n", c->last, c->us, d[0], d[1], d[2]);
 	v->pvalid = TRUE; const float *old = v->path[(n - 1) % HIST]; float *P = v->path[n % HIST]; for (int a = 0; a < 3; a++) { v->vel[a] = d[a]; P[a] = old[a] + d[a]; }
 	c->speed += .2f * (hypotf(d[0], d[1]) / 33 - c->speed);
@@ -175,12 +206,40 @@ static void room(const PppCamera *c, float r[3])
 {
 	float k = CROP[c->v->level]; r[0] = c->m->sw * (1 - k) / 2 - 3; r[2] = MIN(.035f, (1 - k) * .16f); r[1] = (c->m->sh - c->m->sw * k * FH / FW) / 2 - 3; r[0] = MAX(r[0] - r[2] * c->m->sw * k * .28f, 1); r[1] = MAX(r[1] - r[2] * c->m->sw * k * .5f, 1); r[1] = MIN(r[1], r[0] * 1.6f);
 }
-static void warp(const PppCamera *c, guint n, const float S[3], gboolean next, Warp *w)
+/* the pose down the rows of frame n on a path that is known frame by frame */
+static void warp(const PppCamera *c, const float (*path)[3], guint n, const float S[3], gboolean next, Warp *w)
 {
-	const Video *v = c->v; float k = CROP[v->level]; w->win[0] = c->m->sw * k; w->win[1] = w->win[0] * FH / FW; memset(w->a, 0, sizeof w->a * 3); if (!v->level) return;
-	const float *p = v->path[(n - 1) % HIST], *q = v->path[n % HIST], *r = v->path[(n + 1) % HIST]; for (int a = 0; a < 3; a++) { w->b[a] = q[a] - S[a]; w->a[a] = p[a] - S[a]; w->c[a] = (next ? r[a] : 2 * q[a] - p[a]) - S[a]; }
+	const Video *v = c->v; float k = CROP[v->level]; w->win[0] = c->m->sw * k; w->win[1] = w->win[0] * FH / FW; memset(w->p, 0, sizeof w->p); if (!v->level) return;
+	const float *p = path[(n - 1) % HIST], *q = path[n % HIST], *r = path[(n + 1) % HIST];
+	for (int i = 0; i < ROWS; i++) { const float t = ((float) i / (ROWS - 1) - .5f) * v->rho; for (int a = 0; a < 3; a++) w->p[i][a] = q[a] + (t < 0 ? (q[a] - p[a]) * t : ((next ? r[a] : 2 * q[a] - p[a]) - q[a]) * t) - S[a]; }
 }
-static void smooth(const PppCamera *c, guint n, guint first, guint last, float S[3]) { float lim[3]; room(c, lim); steady_smooth((const float (*)[3]) c->v->path, HIST, n, first, last, AHEAD, c->v->level == 2 ? 11 : 6, lim, S); }
+/* the frames that the gyroscope has covered by now, and the path of picture and gyroscope together */
+static void fuse(PppCamera *c, guint first)
+{
+	Video *v = c->v; const gint64 read = c->line_us * c->h * 1000; if (v->trust > 0 && v->trust < 1) v->trust = MAX(v->trust - .1f, 0);
+	while (v->gyro && v->gy1 < v->n) {
+		const guint m = v->gy1 + 1; float s[3] = { 0 }, g[3]; int k = 0; for (; k < ROWS; k++) { if (!turned(c, v->when[m % HIST] + (k - ROWS / 2) * read * 21 / 200, g)) break; for (int a = 0; a < 3; a++) s[a] += g[a] / ROWS; } /* blocks lie within the middle .84 */
+		if (k == ROWS) memcpy(v->turn[m % HIST], s, sizeof s); else if (v->n - m > 6) v->gy0 = m + 1; else break; /* it is late, or was not there */
+		v->gy1 = m;
+	}
+	/* slower than so many frames the picture is right, faster the gyroscope. In good light both are equally good at 6 Hz: a hand
+	 * shifts the phone as well as it turns it. Where the picture finds little to hold on to it errs more, up to 3 frames */
+	const float slow = CLAMP(40 / (v->blocks + 1), 1, 3);
+	for (guint m = first; m <= v->n; m++) {
+		const float *p = v->path[m % HIST], *t = v->turn[m % HIST]; float *r = v->rest[m % HIST], *o = v->cam[m % HIST]; memcpy(o, p, sizeof v->cam[0]); if (v->trust <= 0 || m < v->gy0 || m > v->gy1) continue;
+		steady_rest((const float (*)[3]) v->path, (const float (*)[3]) v->turn, v->when, HIST, m, MAX(first, v->gy0), v->gy1, slow, r); for (int a = 0; a < 3; a++) o[a] += v->trust * (t[a] + r[a] - p[a]);
+	}
+}
+/* the same as warp for a frame that the gyroscope has seen: the true pose of every row */
+static void rows(PppCamera *c, guint n, const float S[3], Warp *w)
+{
+	Video *v = c->v; if (!v->level || v->trust <= 0 || n <= v->gy0 || n >= v->gy1) return; float g[ROWS][3]; const gint64 read = c->line_us * c->h * 1000;
+	for (int i = 0; i < ROWS; i++) if (!turned(c, v->when[n % HIST] + (i - ROWS / 2) * read / (ROWS - 1), g[i])) return; v->guided++;
+	const float *p = v->rest[(n - 1) % HIST], *q = v->rest[n % HIST], *r = v->rest[(n + 1) % HIST];
+	const float up = (float) read / (v->when[n % HIST] - v->when[(n - 1) % HIST]), down = (float) read / (v->when[(n + 1) % HIST] - v->when[n % HIST]);
+	for (int i = 0; i < ROWS; i++) { const float t = (float) i / (ROWS - 1) - .5f; for (int a = 0; a < 3; a++) w->p[i][a] += v->trust * (g[i][a] + q[a] + (t < 0 ? (q[a] - p[a]) * up : (r[a] - q[a]) * down) * t - S[a] - w->p[i][a]); }
+}
+static void smooth(PppCamera *c, guint n, guint first, guint last, float S[3]) { float lim[3]; room(c, lim); steady_smooth((const float (*)[3]) c->v->cam, HIST, n, first, last, AHEAD, c->v->level == 2 ? 11 : 6, lim, c->v->hold, S); }
 /* the viewfinder cannot wait for the future */
 static void follow(PppCamera *c)
 {
@@ -270,11 +329,11 @@ static void focus(PppCamera *c, const guint8 *y, int stride)
 }
 
 /* Common to viewfinder and film: canvas position of a film pixel, with its row's own camera pose. */
-#define WARP_GLSL "uniform vec3 pa,pb,pc;uniform vec2 win,size;uniform float rho;" \
-	"vec2 at(vec2 u){vec2 o=(u-.5)*win;float t=clamp((o.y+pb.y)/size.y*rho,-1.,1.);vec3 q=t<0.?mix(pb,pa,-t):mix(pb,pc,t);float s=sin(q.z),c=cos(q.z);return (vec2(c*o.x-s*o.y,s*o.x+c*o.y)+q.xy)/size+.5;}"
+#define WARP_GLSL "uniform vec3 pose[9];uniform vec2 win,size;" \
+	"vec2 at(vec2 u){vec2 o=(u-.5)*win;float t=clamp((o.y+pose[4].y)/size.y+.5,0.,1.)*8.;int i=int(min(t,7.));vec3 q=mix(pose[i],pose[i+1],t-float(i));float s=sin(q.z),c=cos(q.z);return (vec2(c*o.x-s*o.y,s*o.x+c*o.y)+q.xy)/size+.5;}"
 static void warp_uniforms(guint p, const PppCamera *c, const Warp *w)
 {
-	glUniform3fv(glGetUniformLocation(p, "pa"), 1, w->a); glUniform3fv(glGetUniformLocation(p, "pb"), 1, w->b); glUniform3fv(glGetUniformLocation(p, "pc"), 1, w->c); glUniform2fv(glGetUniformLocation(p, "win"), 1, w->win); glUniform2f(glGetUniformLocation(p, "size"), c->m->sw, c->m->sh); glUniform1f(glGetUniformLocation(p, "rho"), c->v->rho);
+	glUniform3fv(glGetUniformLocation(p, "pose"), ROWS, w->p[0]); glUniform2fv(glGetUniformLocation(p, "win"), 1, w->win); glUniform2f(glGetUniformLocation(p, "size"), c->m->sw, c->m->sh);
 }
 static gboolean plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride, int off, guint *t, EGLImage *im);
 /* The film also remembers. The film frame before this one, still lying in its encoder buffer, is moved to where this one
@@ -423,10 +482,11 @@ static gpointer film(gpointer p)
 static void feed(PppCamera *c)
 {
 	Video *v = c->v; int keep = v->stopping ? 0 : AHEAD;
+	const guint first = v->n > HIST - 4 ? v->n - (HIST - 4) : 0; fuse(c, first);
 	while (v->nfifo > keep) {
 		int i = v->fifo[0]; memmove(v->fifo, v->fifo + 1, --v->nfifo * sizeof *v->fifo); guint n = v->b[i].n; Job *j = g_new0(Job, 1); float S[3]; j->buf = i; j->ts = v->stamp[n % HIST]; j->gain = c->gain; j->left = v->left_over; j->end = v->stopping;
 		if (!v->stopping && g_async_queue_length(v->jobs) > 4) { v->lost++; give(c, i); g_free(j); continue; }
-		smooth(c, n, v->n > HIST - 4 ? v->n - (HIST - 4) : 0, v->n, S); warp(c, n, S, n < v->n, &j->w); memcpy(j->P, v->path[n % HIST], sizeof j->P); memcpy(j->S, S, sizeof S); j->glide = g_getenv("PPP_NO_GLIDE") ? 0 : glide(v, n); g_async_queue_push(v->jobs, j);
+		smooth(c, n, first, v->n, S); warp(c, (const float (*)[3]) v->cam, n, S, n < v->n, &j->w); rows(c, n, S, &j->w); memcpy(j->P, v->cam[n % HIST], sizeof j->P); memcpy(j->S, S, sizeof S); j->glide = g_getenv("PPP_NO_GLIDE") ? 0 : glide(v, n); g_async_queue_push(v->jobs, j);
 	}
 	if (v->stopping) { Job *j = g_new0(Job, 1); j->last = TRUE; g_async_queue_push(v->jobs, j); v->stopping = FALSE; v->filmer = NULL; v->lent = v->nheld ? v->held[0] + 1 : 0; }
 }
@@ -508,7 +568,9 @@ gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **
 	/* picture and sound against one clock that never starts from zero */
 	GstClock *sys = gst_system_clock_obtain(); gst_pipeline_use_clock(GST_PIPELINE(p), sys); gst_object_unref(sys);
 	if (gst_element_set_state(p, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) { enc_free(enc); gst_element_set_state(p, GST_STATE_NULL); gst_object_unref(p); g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Кодер видео не запустился"); return FALSE; }
+	Gyro *gyro = v->level ? gyro_open() : NULL; struct timespec mono, boot; clock_gettime(CLOCK_MONOTONIC, &mono); clock_gettime(CLOCK_BOOTTIME, &boot);
 	GstElement *s = gst_bin_get_by_name(GST_BIN(p), "v"); gst_app_src_set_latency(GST_APP_SRC(s), 700 * GST_MSECOND, GST_CLOCK_TIME_NONE); gst_element_send_event(s, gst_event_new_tag(gst_tag_list_new(GST_TAG_IMAGE_ORIENTATION, turn, NULL))); g_mutex_lock(&c->lock); v->file = g_strdup(path); v->pipe = p; v->frames = v->lost = 0; v->rec0 = g_get_monotonic_time(); v->src = s; v->nfifo = v->lent = 0; v->stopping = FALSE;
+	v->gyro = gyro; v->boot = (boot.tv_sec - mono.tv_sec) * 1000000000ll + boot.tv_nsec - mono.tv_nsec; v->trust = 1; v->agreed = v->guided = 0; v->gy1 = v->n; v->gy0 = v->n + 1; v->hold[3] = 0; v->steered = FALSE; memset(v->kk, 0, sizeof v->kk); memset(v->bb, 0, sizeof v->bb); memset(v->ee, 0, sizeof v->ee);
 	/* the held viewfinder buffers go back now; from here on the film thread returns them */
 	for (int i = 0; i < v->nheld; i++) give(c, v->held[i]); v->nheld = 0; if (!v->jobs) v->jobs = g_async_queue_new(); v->enc = enc; v->filmer = g_thread_new("film", film, c); v->film_thread = v->filmer; g_mutex_unlock(&c->lock); return TRUE;
 }
@@ -519,7 +581,7 @@ static gpointer finish(gpointer p)
 	/* sound ends now, the picture once the frames that looked into the future are drawn: a quarter of a second */
 	End *e = p; PppCamera *c = e->c; Video *v = c->v; for (int i = 0; i < 100 && !g_atomic_int_get(&heard); i++) g_usleep(10000);
 	GstElement *mic = gst_bin_get_by_name(GST_BIN(e->pipe), "mic"); gst_element_send_event(mic, gst_event_new_eos()); gst_object_unref(mic);
-	g_thread_join(v->film_thread); g_mutex_lock(&c->lock); v->film_thread = NULL; v->pipe = v->src = NULL; v->level = c->steadiness; e->frames = v->frames; g_message("video: %.1f s, %d frames, %" G_GUINT64_FORMAT " dropped", e->secs, e->frames, v->lost); g_mutex_unlock(&c->lock);
+	g_thread_join(v->film_thread); g_mutex_lock(&c->lock); v->film_thread = NULL; v->pipe = v->src = NULL; v->level = c->steadiness; e->frames = v->frames; Gyro *gyro = v->gyro; v->gyro = NULL; g_message("video: %.1f s, %d frames, %" G_GUINT64_FORMAT " dropped, %u with the gyroscope", e->secs, e->frames, v->lost, v->guided); g_mutex_unlock(&c->lock); gyro_close(gyro);
 	g_atomic_int_set(&v->ending, 0); /* from here on the camera may go or film again */ gst_app_src_end_of_stream(GST_APP_SRC(e->src)); gst_element_send_event(e->pipe, gst_event_new_eos());
 	GstBus *bus = gst_element_get_bus(e->pipe); GstMessage *m = gst_bus_timed_pop_filtered(bus, 8 * GST_SECOND, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
 	if (!m) e->error = g_strdup("Видео не удалось завершить"); else if (GST_MESSAGE_TYPE(m) == GST_MESSAGE_ERROR) { GError *x = NULL; char *dbg = NULL; gst_message_parse_error(m, &x, &dbg); g_message("recording: %s: %s", x->message, dbg); g_free(dbg); e->error = g_strdup_printf("Запись прервалась: %s", x->message); g_error_free(x); }
@@ -546,7 +608,7 @@ static gboolean plane(EGLDisplay d, int fd, int fourcc, int w, int h, int stride
 gboolean ppp_video_render(PppCamera *c, int w, int h, GError **error)
 {
 	Video *v = c->v; if (!v->gl) { if (!(v->prog = ppp_program_gl(PPP_VS, VFS, error))) return FALSE; glGenVertexArrays(1, &v->vao); v->gl = TRUE; }
-	g_mutex_lock(&c->lock); int i = v->nheld ? v->held[v->nheld - 1] : -1; Warp wp; if (i >= 0) warp(c, v->b[i].n, v->soft, FALSE, &wp); int rot = c->rot; g_mutex_unlock(&c->lock);
+	g_mutex_lock(&c->lock); int i = v->nheld ? v->held[v->nheld - 1] : -1; Warp wp; if (i >= 0) warp(c, (const float (*)[3]) v->path, v->b[i].n, v->soft, FALSE, &wp); int rot = c->rot; g_mutex_unlock(&c->lock);
 	glViewport(0, 0, w, h); glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); if (i < 0) return TRUE; glActiveTexture(GL_TEXTURE0);
 	if (!v->ty[i]) { EGLDisplay d = eglGetCurrentDisplay(); if (!plane(d, v->b[i].fd, 0x20203852 /* R8 */, c->m->sw, c->m->sh, c->stride, 0, &v->ty[i], &v->iy[i]) || !plane(d, v->b[i].fd, 0x38385247 /* GR88 */, c->m->sw / 2, c->m->sh / 2, c->stride, c->stride * c->m->sh, &v->tuv[i], &v->iuv[i])) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Видеоядро не приняло буфер камеры"); return FALSE; } }
 	static const float R[2][3][6] = { { { 1,0, 0,1, 0,0 }, { 0,-1, 1,0, 0,1 }, { -1,0, 0,-1, 1,1 } }, { { -1,0, 0,1, 1,0 }, { 0,-1, -1,0, 1,1 }, { 1,0, 0,-1, 0,1 } } };
