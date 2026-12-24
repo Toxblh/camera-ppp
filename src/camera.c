@@ -83,7 +83,7 @@ gint64 ppp_stamp(const struct v4l2_buffer *b)
 /* ---- exposure ---- */
 void ppp_expose(PppCamera *c, float us, float gain)
 {
-	int lines = CLAMP(lrint(us / c->line_us), 4, 65515), /* 0.717 s at most: what the driver takes */ vb = MAX(lines + c->m->margin - c->h, c->video ? ppp_get_ctrl(c->sfd, V4L2_CID_VBLANK) * 0 + (c->m->front ? 24 : c->h > 2000 ? 120 : 44) : c->m->vblank_min), code;
+	int lines = CLAMP(lrint(us / c->line_us), 4, 65515), /* 0.717 s at most: what the driver takes */ vb = MAX(lines + c->m->margin - c->h, c->rate ? lrint(1e6 / c->rate / c->line_us) - c->h : c->video ? ppp_get_ctrl(c->sfd, V4L2_CID_VBLANK) * 0 + (c->m->front ? 24 : c->h > 2000 ? 120 : 44) : c->m->vblank_min), code;
 	/* Both sensor drivers start with a digital gain above one: 1024 (4 times) for IMX258, 512 (twice) for OV8858, the unit being
 	 * 256. That left the low bits of the 10 empty and cut the lights. `gain` still counts from there; now the analogue part does as
 	 * much of it as it can (up to 16) and the digital part only the rest. */
@@ -953,6 +953,7 @@ PppCamera *ppp_camera_new(gboolean front, gboolean video, GError **error)
 {
 	PppCamera *c = g_new0(PppCamera, 1); c->m = &MODELS[front ? 1 : 0]; c->video = video;
 	if (video && g_getenv("PPP_ISP_FULL")) { static Model full; full = *c->m; full.vw = full.w; full.vh = full.h; full.sw = full.w & ~63; full.sh = full.h; c->m = &full; } /* experiment */
+	const char *rate = video && !front ? g_getenv("PPP_RATE") : NULL; if (rate) { static Model fast; fast = *c->m; fast.vw = 2104; fast.vh = fast.sh = 1480; c->m = &fast; c->rate = CLAMP(atoi(rate), 15, 60); } /* experiment: docs/sixty.md */
 	 defects_load(c->m); c->steadiness = 1; c->vfd = c->sfd = c->lfd = c->pfd = -1; for (int i = 0; i < NBUF; i++) c->b[i].fd = -1;
 	g_mutex_init(&c->lock); g_mutex_init(&c->vlock); c->progress = -1; c->rg = .78f; c->bg = .4f; c->white = .5f; c->roix = c->roiy = .5f; c->rot = 1; c->zoom = 1;
 	if (!ppp_setup(c, error)) { ppp_camera_free(c); return NULL; }

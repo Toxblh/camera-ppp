@@ -115,7 +115,7 @@ static gboolean give(PppCamera *c, int i)
 
 gboolean ppp_video_start(PppCamera *c, GError **error)
 {
-	Video *v = c->v = g_new0(Video, 1); v->orient = 1; v->level = c->steadiness; v->rho = c->line_us * c->h / 33333.f; for (int i = 0; i < 4; i++) v->lum[i / 2][i % 2] = g_malloc0((size_t) c->m->sw * c->m->sh / 16);
+	Video *v = c->v = g_new0(Video, 1); v->orient = 1; v->level = c->steadiness; v->rho = c->line_us * c->h * (c->rate ? c->rate : 30) / 1e6f; for (int i = 0; i < 4; i++) v->lum[i / 2][i % 2] = g_malloc0((size_t) c->m->sw * c->m->sh / 16);
 	for (int i = 0; i < 256; i++) { float y = CLAMP((i - 16) / 219.f, 0, 1), lo = 0, hi = 1; for (int k = 0; k < 18; k++) { float mid = (lo + hi) / 2; if (curve(mid) < y) lo = mid; else hi = mid; } v->linf[i] = lo; }
 	struct v4l2_format f = { .type = CAPTURE }; f.fmt.pix_mp.width = c->m->sw; f.fmt.pix_mp.height = c->m->sh; f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12; f.fmt.pix_mp.num_planes = 1;
 	if (ioctl(c->vfd, VIDIOC_S_FMT, &f)) FAIL("Камера занята другим приложением");
