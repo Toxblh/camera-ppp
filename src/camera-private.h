@@ -43,6 +43,8 @@ typedef struct {
 /* read noise of a sample in 8-bit units, measured (tools/noise.c); with a fixed 1.5 noise passed for texture in the dark and the focus chased it */
 #define NOISE_FLOOR(c, g) ((c)->m->front ? .3f + .015f * (g) * (g) : .04f + .105f * (g) * (g))
 
+enum { SHIFTS = 25, PARTS = 16 };
+typedef struct { float shift, error, sure, here; } Phase;   /* see phase_read */
 typedef struct { guint8 *map; size_t len; int fd; float us, gain; int focus; guint seq; gboolean steady; float mean; } Buf;
 #define PPP_PIXEL_FILTER (V4L2_CID_USER_BASE + 0x1f00)   /* front, only with the driver from driver/ */
 #define NBLACK 6            /* frames without light that a long shot takes along */
@@ -67,7 +69,7 @@ struct _PppCamera {
 	float us, gain, tus, tgain, tev; int settle;       /* exposure now, and frames until it is on the sensor */
 	float mean, level;                            /* brightness of the newest frame, and its slow average */ float rg, bg, white;                          /* light estimate, 97th percentile for display */
 	float roix, roiy; gboolean tapped; gint64 tap_until;
-	PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; float lockx, locky; int lost; gint64 locked_at; /* where the picture was when focus was last sure, and frames of unknown movement since */ int poslast; int sweep; float swept[8], ftrack; float pd, pdconf;
+	PppFocus fstate; int fpos, fwait, fiter, foff; gint64 fstart; int ffrom, fmoves; PppFocus flast; float slope, plast; float lockx, locky; int lost; gint64 locked_at; /* where the picture was when focus was last sure, and frames of unknown movement since */ int poslast; int sweep; float swept[8]; int fsure, looks; /* where focus was last certain, frames without an answer */ Phase ph; float phases[2][PARTS][SHIFTS]; int phase_at[2]; /* the small window and the wide one, and where the lens was */
 	Shot *want;                                   /* tripod burst being collected */ int wskip; float saved_us, saved_gain; float burnt; /* share of the picture that is burnt out */ int hold; /* frames of another exposure on the way: the viewfinder keeps its brightness */ int nudged; gint64 set_at, lens_at;
 	guint16 prow[192], pcol[256]; gboolean pvalid; float speed; int calm; float tmax; float px, py, sx, sy, step; /* path of the picture and its smoothed copy, sensor px */   /* hand movement, sensor px per ms */
 	double fps; gint64 last; int rot;            /* quarter turns of the picture: 1 portrait, 0 and 2 landscape */ double zoom, ev;

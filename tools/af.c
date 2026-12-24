@@ -13,7 +13,7 @@ int main(int argc, char **argv)
 	static const int to[] = { 240, 300, 240, 180, 240, 340, 240, 420, 240, 520, 240 }; g_mutex_lock(&c->lock); c->fwait = 1 << 30; g_mutex_unlock(&c->lock);
 	for (unsigned k = 0; k < G_N_ELEMENTS(to); k++) {
 		g_mutex_lock(&c->lock); ppp_lens(c, to[k]); c->fwait = 1 << 30; gint64 t0 = g_get_monotonic_time(); guint last = c->seq; g_mutex_unlock(&c->lock); printf("lens %d:", to[k]);
-		for (int i = 0; i < 9; i++) { for (;;) { g_mutex_lock(&c->lock); if (c->seq != last && c->nheld) break; g_mutex_unlock(&c->lock); g_usleep(1000); } last = c->seq; Buf b = c->b[c->held[c->nheld - 1]]; g_mutex_unlock(&c->lock); gint64 t = g_get_monotonic_time(); float s, q; gboolean ok = phase(c, &b, .5f, .5f, &s, &q); printf(" %d:%+.2f%s", (int) ((t - t0) / 1000), s, ok ? "" : "?"); if (i == 8) printf("  (phase takes %.1f ms, conf %.2f)", (g_get_monotonic_time() - t) / 1e3, q); }
+		for (int i = 0; i < 9; i++) { for (;;) { g_mutex_lock(&c->lock); if (c->seq != last && c->nheld) break; g_mutex_unlock(&c->lock); g_usleep(1000); } last = c->seq; Buf b = c->b[c->held[c->nheld - 1]]; g_mutex_unlock(&c->lock); gint64 t = g_get_monotonic_time(); g_mutex_lock(&c->lock); memset(c->phases, 0, sizeof c->phases); phase(c, &b); g_mutex_unlock(&c->lock); printf(" %d:%+.2f%s", (int) ((t - t0) / 1000), c->ph.shift, MAX(c->ph.sure, c->ph.here) > 3 ? "" : "?"); if (i == 8) printf("  (phase takes %.1f ms, sure %.1f)", (g_get_monotonic_time() - t) / 1e3, c->ph.sure); }
 		puts("");
 	}
 	ppp_camera_free(c); return 0;
