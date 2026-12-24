@@ -424,6 +424,14 @@ gboolean ppp_camera_dump(PppCamera *c, const char *path, int n)
 /* The microphone thumps when the codec wakes up for it (.15 of full scale, 60 ms in): the first tenth of a second stays out */
 static gint heard; /* sound flows; a file whose sound never came cannot be opened */
 static GstPadProbeReturn wake(GstPad *pad, GstPadProbeInfo *i, gpointer p) { GstClockTime *t = p, now = GST_BUFFER_PTS(GST_PAD_PROBE_INFO_BUFFER(i)); if (!*t) *t = now + 1; if (now < *t + 100 * GST_MSECOND) return GST_PAD_PROBE_DROP; g_atomic_int_set(&heard, 1); return GST_PAD_PROBE_REMOVE; }
+/* mp4mux leaves out the size of a lone last sound frame that is as big as the first of its part, and players refuse the whole broken-off
+ * film: such an entry becomes free space. In a finished film none of these tables is left */
+static GstPadProbeReturn mend(GstPad *pad, GstPadProbeInfo *i, gpointer p)
+{
+	guint8 *a, t[4]; GstMapInfo m; if (gst_buffer_extract(GST_PAD_PROBE_INFO_BUFFER(i), 4, t, 4) < 4 || memcmp(t, "moof", 4)) return GST_PAD_PROBE_OK;
+	GstBuffer *b = i->data = gst_buffer_make_writable(GST_PAD_PROBE_INFO_BUFFER(i)); if (!gst_buffer_map(b, &m, GST_MAP_READWRITE)) return GST_PAD_PROBE_OK;
+	while ((a = memmem(m.data, m.size, "\0\0\0\24trun\0\0\0\1", 12))) memcpy(a + 4, "free", 4); gst_buffer_unmap(b, &m); return GST_PAD_PROBE_OK;
+}
 #define ROOM (100ull << 20)    /* disk that a film leaves free: with less the phone itself gets into trouble */
 static gboolean disk(const char *path) { g_autofree char *d = g_path_get_dirname(path); struct statvfs s; return statvfs(d, &s) || (guint64) s.f_bavail * s.f_frsize > ROOM; }
 /* Why the film has to be stopped now, or NULL. What went wrong stays on the bus, for finish() */
@@ -445,6 +453,7 @@ gboolean ppp_camera_record(PppCamera *c, const char *path, int orient, GError **
 		"pulsesrc name=mic do-timestamp=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000 ! queue ! fdkaacenc bitrate=128000 ! aacparse ! queue max-size-time=4000000000 ! mux. mp4mux name=mux fragment-duration=1000 fragment-mode=first-moov-then-finalise ! filesink name=out async=false");
 	GstElement *p = gst_parse_launch(d, error); if (!p) { enc_free(enc); return FALSE; } if (error && *error) { enc_free(enc); gst_object_unref(p); return FALSE; } GstElement *o = gst_bin_get_by_name(GST_BIN(p), "out"); g_object_set(o, "location", path, NULL); gst_object_unref(o);
 	g_atomic_int_set(&heard, 0); GstElement *mic = gst_bin_get_by_name(GST_BIN(p), "mic"); GstPad *pad = gst_element_get_static_pad(mic, "src"); gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, wake, g_new0(GstClockTime, 1), g_free); gst_object_unref(pad); gst_object_unref(mic);
+	GstElement *mux = gst_bin_get_by_name(GST_BIN(p), "mux"); pad = gst_element_get_static_pad(mux, "src"); gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, mend, NULL, NULL); gst_object_unref(pad); gst_object_unref(mux);
 	/* picture and sound against one clock that never starts from zero */
 	GstClock *sys = gst_system_clock_obtain(); gst_pipeline_use_clock(GST_PIPELINE(p), sys); gst_object_unref(sys);
 	if (gst_element_set_state(p, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) { enc_free(enc); gst_element_set_state(p, GST_STATE_NULL); gst_object_unref(p); g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Кодер видео не запустился"); return FALSE; }
