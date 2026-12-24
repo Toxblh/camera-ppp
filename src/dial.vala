@@ -7,7 +7,7 @@
  * the right edge, more upwards. When the phone lies on its side and the screen has not turned, more
  * is still upwards for the eye: see flipped. Drawn with Cairo on its own small surface; nothing moves unless
  * the finger does. */
-public class CameraPpp.Dial : Gtk.DrawingArea {
+public class CameraPpp.Dial : Sheet {
 	public delegate string Format (double value);
 
 	public signal void moved (double value);   /* by the finger or on the way to a chip */
@@ -55,7 +55,7 @@ public class CameraPpp.Dial : Gtk.DrawingArea {
 		this.chips = chips;
 		this.format = (owned) format;
 		value = log ? min : 0;
-		set_draw_func (draw);
+		paint = draw;
 		lay ();
 		notify["vertical"].connect (lay);
 		notify["value"].connect (queue_draw);
@@ -398,6 +398,25 @@ public class CameraPpp.Dial : Gtk.DrawingArea {
 		cr.fill ();
 		cr.set_source_rgb (0, 0, 0);
 		text (cr, format (value), b, STRIP + 4 + deep / 2, 14, true);
+	}
+}
+
+/* A drawing area that lies on the picture. GTK keeps what a plain one draws as a recipe: with every camera picture under it the drawing
+ * was painted again on the processor and uploaded, a third of the work of the main thread. A texture stays as long as nothing changes. */
+public class CameraPpp.Sheet : Gtk.DrawingArea {
+	public Gtk.DrawingAreaDrawFunc? paint;
+
+	public override void snapshot (Gtk.Snapshot s) {
+		int w = get_width (), h = get_height (), k = scale_factor;
+		if (w < 1 || h < 1)
+			return;
+		var image = new Cairo.ImageSurface (ARGB32, w * k, h * k);
+		image.set_device_scale (k, k);
+		paint (this, new Cairo.Context (image), w, h);
+		image.flush ();
+		unowned uint8[] data = image.get_data ();
+		data.length = image.get_stride () * h * k;
+		s.append_texture (new Gdk.MemoryTexture (w * k, h * k, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, new Bytes (data), image.get_stride ()), Graphene.Rect () { size = { w, h } });
 	}
 }
 
