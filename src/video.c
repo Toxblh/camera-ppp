@@ -33,8 +33,9 @@ struct Video {
 	struct rkisp1_params_cfg *par[NP]; size_t plen; gboolean pbusy[NP]; gboolean pon;
 	guint8 lin[256]; float linf[256];
 	gboolean pvalid; float blackgain;   /* the gain the ISP's black level was set for */
-	/* contrast focus */
-	float sharp, best; int bestpos, step, left; int wait;
+	/* contrast focus: sharpness to be kept and as it is, for how many frames a loss must last, the picture's place then; the glide:
+	 * its way (0: none), the second one, the target (0: not known yet), where it began, what it has seen; the lens in the last two frames */
+	float sharp, now, best, plain, spot[2]; int patience, seek, target, from, steps, lens[2], nseen; gboolean back, astray; struct { float s; int at; } seen[192];
 	/* recording */
 	GstElement *pipe, *src; gint64 rec0; guint64 frames, lost; char *file; PppDone done; gpointer data; int orient;
 	/* GL */
@@ -205,22 +206,53 @@ static void measure(PppCamera *c, const guint8 *y, int stride)
 	if (f > .85f && f < 1.18f) return; f = powf(CLAMP(f, .3f, 4.f), .6f); if (v->filmer) f = CLAMP(f, .84f, 1.19f); /* so much the film makes a glide of, see glide() */
 	float us, gain, ev = CLAMP(c->tev * f, 40.f, 480000.f); ppp_program(c, ev, 30000, &us, &gain); us = MIN(us, 30000); gain = CLAMP(ev / us, PPP_LEAST_GAIN(c), 16); if (fabsf(us * gain / (c->tus * c->tgain) - 1) > .04f) { c->tev = us * gain; ppp_expose(c, us, gain); c->settle = 3; }
 }
-/* No phase pixels behind the binning: climb the contrast hill. */
+/* No phase pixels behind the binning: contrast has to do, across and down. In a dim room more than half of it is noise, and a film
+ * far out of focus passed for a sharp one: what the plainest of 8x10 cells show is taken off. On the fourth root of light lamps
+ * and windows don't outshout the rest, and against its mean exposure may move meanwhile. */
 static float contrast(PppCamera *c, const guint8 *y, int stride)
 {
-	const int w = c->m->sw, h = c->m->sh, x0 = CLAMP((int) (c->roix * w) - 200, 8, w - 408), y0 = CLAMP((int) (c->roiy * h) - 160, 8, h - 328); guint8 row[404]; double s = 0; for (int j = 0; j < 320; j += 4) { memcpy(row, y + (size_t) (y0 + j) * stride + x0, sizeof row); for (int i = 2; i < 402; i++) { int d = 2 * row[i] - row[i - 2] - row[i + 2]; s += d * d; } } return s / (80 * 400);
+	enum { N = 200 }; Video *v = c->v; const int w = c->m->sw, h = c->m->sh, x0 = CLAMP((int) (c->roix * w) - N, 8, w - 2 * N - 8), y0 = CLAMP((int) (c->roiy * h) - 160, 8, h - 328); guint8 row[2 * N]; int l[3][N], root[256]; float cell[80] = { 0 }, s = 0, m = 0, plain = 0; for (int i = 0; i < 256; i++) root[i] = lrintf(1000 * sqrtf(sqrtf(MAX(v->linf[i], v->linf[17]))));
+	for (int j = 0; j < 80; j++) {
+		int *q = l[j % 3], *q1 = l[(j + 2) % 3], *q2 = l[(j + 1) % 3]; memcpy(row, y + (size_t) (y0 + 4 * j) * stride + x0, sizeof row); for (int i = 0; i < N; i++) m += q[i] = root[row[2 * i]] + root[row[2 * i + 1]];
+		if (j > 1) for (int i = 1; i < N - 1; i++) { const int a = 2 * q[i] - q[i - 1] - q[i + 1], b = 2 * q1[i] - q[i] - q2[i]; cell[j / 10 * 10 + i / 20] += a * a + b * b; }
+	}
+	m /= 80 * N; for (int k = 0; k < 80; k++) s += cell[k] /= (k < 10 ? 8 : 10) * (k % 10 % 9 ? 20 : 19) * m * m * 1e-6f;
+	for (int n = 0; n < 9; n++) { int i = 0; for (int k = 1; k < 80; k++) if (cell[k] < cell[i]) i = k; plain = cell[i]; cell[i] = G_MAXFLOAT; }
+	s /= 80; v->plain += (v->plain ? .2f : 1) * (plain - v->plain); return MAX(s - v->plain, .05f * s);
 }
-void ppp_video_focus(PppCamera *c) { Video *v = c->v; if (!v || c->lfd < 0) return; v->best = -1; v->bestpos = c->fpos; v->step = 14; v->left = 11; ppp_lens(c, c->fpos - 5 * 14); v->wait = 3; c->fstate = PPP_FOCUS_SEEKING; }
+/* The film shows every move of the lens, so it glides: off one way, back when it gets worse, over the top and a little down behind
+ * it, then home to the middle of the top. dir: which way first */
+static void seek(PppCamera *c, int dir) { Video *v = c->v; v->seek = dir; v->from = c->fpos; v->target = v->nseen = v->steps = v->best = 0; v->back = v->astray = FALSE; memcpy(v->spot, v->path[v->n % HIST], sizeof v->spot); c->foff = 0; c->fstate = PPP_FOCUS_SEEKING; }
+void ppp_video_focus(PppCamera *c) { if (c->v && c->lfd >= 0) { c->v->patience = 20; c->v->plain = 0; seek(c, c->fpos < 280 ? 1 : -1); } }
 static void focus(PppCamera *c, const guint8 *y, int stride)
 {
-	Video *v = c->v; if (c->lfd < 0) return; if (v->wait) { v->wait--; return; } float s = contrast(c, y, stride);
-	if (c->tapped && g_get_monotonic_time() > c->tap_until && !v->left) { c->tapped = FALSE; c->roix = c->roiy = .5f; v->sharp = 0; return; }
-	if (!v->left) { /* idle: remember how sharp it was, look again when it has dropped for a while */
-		if (v->sharp <= 0) v->sharp = s; if (s > v->sharp) v->sharp += .1f * (s - v->sharp); if (s < v->sharp * .55f && c->speed < .1f) { if (++c->foff > 20) { c->foff = 0; ppp_video_focus(c); } } else c->foff = 0; return;
+	enum { NEAR = 560, FAR = 120, LEG = 120 };
+	/* a frame shows the lens where it was sent the frame before (tools/film-focus.c), and the average is another one behind */
+	Video *v = c->v; if (c->lfd < 0) return; const int at = v->lens[1] ? v->lens[1] : c->fpos; v->lens[1] = v->lens[0]; v->lens[0] = c->fpos;
+	const float s = contrast(c, y, stride), *P = v->path[v->n % HIST]; const gboolean quick = c->tapped || !v->filmer; v->now += ((v->seek ? v->nseen : v->sharp > 0) ? .5f : 1) * (s - v->now);
+	if (!v->seek) {
+		if (c->tapped && g_get_monotonic_time() > c->tap_until) { c->tapped = FALSE; c->roix = c->roiy = .5f; v->sharp = 0; return; }
+		if (v->sharp <= 0) { v->sharp = v->now; v->spot[0] = P[0]; v->spot[1] = P[1]; if (v->patience) return; v->astray = TRUE; v->patience = 6; } /* a camera just opened knows nothing of its focus */
+		if (v->now > v->sharp) v->sharp += .1f * (v->now - v->sharp);
+		/* Something else in front of the camera, or the same no longer sharp: when that has lasted, and with a quiet hand. */
+		if (hypotf(P[0] - v->spot[0], P[1] - v->spot[1]) > c->m->sw / 4) v->astray = TRUE;
+		if ((v->astray || v->now < v->sharp * .6f) && c->speed < .1f && !c->settle) c->foff++; else c->foff = MAX(c->foff - 2, 0);
+		if (c->foff > v->patience) seek(c, c->fpos < 280 ? 1 : -1); return;
 	}
-	if (s > v->best) { v->best = s; v->bestpos = c->fpos; }
-	if (--v->left > 0 && !(s < v->best * .6f && v->best > 0 && v->left < 7)) { ppp_lens(c, c->fpos + v->step); v->wait = 2; return; }
-	v->left = 0; ppp_lens(c, v->bestpos); v->wait = 3; v->sharp = 0; c->fstate = PPP_FOCUS_LOCKED;
+	if (c->speed > .4f && !c->tapped) { v->seek = 0; v->sharp = v->now; v->astray = TRUE; c->fstate = PPP_FOCUS_IDLE; return; }
+	const int most = quick ? 12 : 5; if (v->target) {
+		const int d = v->target - c->fpos; if (d) { ppp_lens(c, c->fpos + CLAMP(d, -most, most)); return; } if (at != v->target) return;
+		/* found again where it was: look less often, do not pump */
+		v->patience = abs(v->target - v->from) < 15 ? CLAMP(v->patience * 2, 20, 60) : 20; v->seek = 0; v->astray = v->sharp > 0 && v->now < v->best * .8f; /* somebody only walked by: look again */ if (c->fstate != PPP_FOCUS_FAILED) c->fstate = PPP_FOCUS_LOCKED; return;
+	}
+	if (!quick && v->nseen && s > 1.8f * v->seen[v->nseen - 1].s && s > v->best) { seek(c, c->fpos < 280 ? 1 : -1); return; } /* so much no lens does: somebody has gone out of the way */
+	if (v->nseen < 192) { v->seen[v->nseen].s = v->now; v->seen[v->nseen++].at = at; } v->best = MAX(v->best, v->now);
+	const int gone = (at - v->from) * v->seek; const gboolean worse = gone > 0 && v->now < v->best * .85f, dull = !c->tapped && gone > LEG && v->best < v->seen[0].s * 1.15f, end = v->seek > 0 ? c->fpos >= NEAR : c->fpos <= FAR;
+	if (!worse && !dull && !end) { ppp_lens(c, CLAMP(c->fpos + v->seek * MIN(2 + v->steps++ / 2, most), FAR, NEAR)); return; }
+	float sum = 0, mid = 0, low = v->best; int top = 0; for (int i = 0; i < v->nseen; i++) { low = MIN(low, v->seen[i].s); if (v->seen[i].s >= v->best) top = v->seen[i].at; }
+	for (int i = 0; i < v->nseen; i++) if (abs(v->seen[i].at - top) < 40) { const float w = MAX(v->seen[i].s - .8f * v->best, 0); sum += w; mid += w * v->seen[i].at; } /* only this hill: what is behind may be sharp too */
+	if (!v->back && (mid / sum - v->from) * v->seek < 15) { v->back = TRUE; v->seek = -v->seek; v->steps = 0; return; }
+	const gboolean found = low < .85f * v->best; v->target = found ? lrintf(mid / sum) : v->from; v->sharp = found ? v->best : 0; if (!found && c->tapped) c->fstate = PPP_FOCUS_FAILED;
 }
 
 /* Common to viewfinder and film: canvas position of a film pixel, with its row's own camera pose. */
@@ -375,7 +407,7 @@ gpointer ppp_video_run(gpointer p)
 		if (b.flags & V4L2_BUF_FLAG_ERROR) { give(c, b.index); continue; }
 		const guint8 *y = v->b[b.index].map; g_mutex_lock(&c->lock); c->seq++; gint64 t = ppp_stamp(&b); if (c->last && t > c->last) c->fps += .1 * (1e6 / (t - c->last) - c->fps); c->last = t;
 		if (c->settle && c->last > c->set_at && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; }
-		if (v->dump && !c->settle && !v->left && !v->wait) { size_t z = (size_t) c->stride * c->m->sh * 3 / 2; v->shot[v->dumped] = g_malloc(z); memcpy(v->shot[v->dumped], y, z); if (++v->dumped == v->dump) v->dump = 0; }
+		if (v->dump && !c->settle && !v->seek) { size_t z = (size_t) c->stride * c->m->sh * 3 / 2; v->shot[v->dumped] = g_malloc(z); memcpy(v->shot[v->dumped], y, z); if (++v->dumped == v->dump) v->dump = 0; }
 		if (v->sum) { /* everything stays frozen meanwhile; the middle half of the frame is added up */
 			if (v->skip) v->skip--; else {
 				const int W = 2080, H = 1560, x0 = (c->m->sw - W) / 2 & ~1, y0 = (c->m->sh - H) / 2 & ~1; guint32 *a = v->acc;
