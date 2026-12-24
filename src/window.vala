@@ -679,6 +679,11 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 		if (rec >= 0) {
 			details.visible = true;
 			details.label = "● %d:%02d".printf ((int) rec / 60, (int) rec % 60);
+			var trouble = camera.get_trouble ();
+			if (trouble != null) {
+				toasts.add_toast (new Adw.Toast (trouble));
+				film ();
+			}
 		}
 		if (landscape)
 			turn ();
@@ -829,13 +834,13 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 				application.uninhibit (awake);
 			awake = 0;
 			modes.sensitive = flip.sensitive = true;
-			steady ();
 			camera.stop_recording ((p, error, seconds, frames) => {
 				if (error != null)
 					toasts.add_toast (new Adw.Toast (error));
 				else
 					video_done (p);
 			});
+			steady ();
 			details.visible = settings.details;
 			return;
 		}

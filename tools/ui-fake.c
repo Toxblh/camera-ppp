@@ -59,3 +59,4 @@ gboolean ppp_camera_record(PppCamera *c, const char *path, int orientation, GErr
 void ppp_camera_stop_recording(PppCamera *c, PppDone done, gpointer data) { c->rec = -1; c->done = done; c->data = data; g_idle_add(finish, c); }
 void ppp_camera_set_steadiness(PppCamera *c, int level) { (void) c; (void) level; }
 double ppp_camera_get_recorded(PppCamera *c) { return c->rec < 0 ? -1 : (g_get_monotonic_time() - c->rec) / 1e6; }
+const char *ppp_camera_get_trouble(PppCamera *c) { return NULL; }
