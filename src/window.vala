@@ -660,14 +660,15 @@ public class CameraPpp.Window : Adw.ApplicationWindow {
 
 	private void advance () {
 		var s = camera.get_sequence ();
+		if (s == seen)
+			return;
+		seen = s;
+		/* together with a picture, never between two: that took a frame of the window and of the compositor just for the ring */
 		var pending = Ppp.pending ();
 		if (pending > 0 || busy.visible) {
 			busy.visible = pending > 0;
 			busy.queue_draw ();
 		}
-		if (s == seen)
-			return;
-		seen = s;
 		view.frame ();
 		var p = camera.get_progress ();
 		if (p >= 0 || exposing)

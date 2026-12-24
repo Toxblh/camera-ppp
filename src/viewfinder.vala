@@ -20,7 +20,7 @@ public class CameraPpp.Viewfinder : Adw.Bin {
 	private const double ENGINE_HOLD = 15;
 
 	private Gtk.GLArea area;
-	private Gtk.DrawingArea glass;
+	private Sheet glass;
 	private double tap_x = -1;
 	private double tap_y;
 	private int64 tap_time;
@@ -46,8 +46,8 @@ public class CameraPpp.Viewfinder : Adw.Bin {
 		area = new Gtk.GLArea () { hexpand = true, vexpand = true, auto_render = false, allowed_apis = Gdk.GLAPI.GLES };
 		area.render.connect (render);
 		area.unrealize.connect (release);
-		glass = new Gtk.DrawingArea () { can_target = false };
-		glass.set_draw_func (draw);
+		glass = new Sheet () { can_target = false };
+		glass.paint = draw;
 		var layers = new Gtk.Overlay () { child = area };
 		layers.add_overlay (glass);
 		child = layers;
@@ -109,9 +109,9 @@ public class CameraPpp.Viewfinder : Adw.Bin {
 		}));
 		add_controller (pinch);
 
-		settings.notify["grid"].connect (glass.queue_draw);
-		notify["countdown"].connect (glass.queue_draw);
-		notify["turned"].connect (glass.queue_draw);
+		settings.notify["grid"].connect (redraw);
+		notify["countdown"].connect (redraw);
+		notify["turned"].connect (redraw);
 	}
 
 	/* x and y in widget pixels */
@@ -124,7 +124,7 @@ public class CameraPpp.Viewfinder : Adw.Bin {
 		tap_time = get_monotonic_time ();
 		set_stops (0);
 		camera.focus_at (x / get_width (), y / get_height ());
-		glass.queue_draw ();
+		redraw ();
 	}
 
 	/* focus and exposure stay here until the next tap */
@@ -148,7 +148,7 @@ public class CameraPpp.Viewfinder : Adw.Bin {
 			camera.set_lock (false);
 #endif
 		tap_time = get_monotonic_time () - 2000000; /* the ring fades out from here */
-		glass.queue_draw ();
+		redraw ();
 	}
 
 	public void set_stops (double stops) {
@@ -157,7 +157,7 @@ public class CameraPpp.Viewfinder : Adw.Bin {
 			camera.set_brightness (stops);
 		if (stops != ev)
 			ev = stops;
-		glass.queue_draw ();
+		redraw ();
 	}
 
 	public void set_zoom (double z, bool by_pinch = false) {
@@ -173,18 +173,25 @@ public class CameraPpp.Viewfinder : Adw.Bin {
 
 	public void blink () {
 		blink_until = get_monotonic_time () + 90000;
-		glass.queue_draw ();
+		redraw ();
 		Timeout.add (100, () => {
-			glass.queue_draw ();
+			redraw ();
 			return Source.REMOVE;
 		});
 	}
 
+	private void redraw () {
+		glass.visible = true;
+		glass.queue_draw ();
+	}
+
 	public void frame () {
 		area.queue_render ();
+		var now = get_monotonic_time ();
+		/* as large as the picture: out of the way when nothing is on it */
+		glass.visible = tap_x >= 0 || settings.grid || countdown > 0 || now < blink_until;
 		if (tap_x < 0)
 			return;
-		var now = get_monotonic_time ();
 #if !PPP_LOCK
 		if (locked && now - lock_time > ENGINE_HOLD * 1e6)
 			let_go ();
@@ -200,7 +207,7 @@ public class CameraPpp.Viewfinder : Adw.Bin {
 		locked = false;
 		ev = 0;
 		tap_x = -1;
-		glass.queue_draw ();
+		redraw ();
 	}
 
 	/* textures refer to camera buffers: drop them first */

@@ -658,7 +658,22 @@ static void first_look(PppCamera *c, Shot *s, const float *over)
 void ppp_camera_set_quick(PppCamera *c, PppQuick fn, gpointer data) { c->quick = fn; c->quick_data = data; }
 void ppp_camera_set_drafted(PppCamera *c, PppDrafted fn, gpointer data) { c->drafted = fn; c->drafted_data = data; }
 
-typedef struct { PppCamera *c; Shot *s; int id[HOLD]; } Copy;
+/* Copying a frame out of the driver's memory, which no cache covers, takes two to three times as long as the next one takes to come.
+ * Done on the camera thread it left the viewfinder, metering and the end of the burst up to 1.5 s behind; now the frame is kept
+ * from the driver until this thread has been there. */
+typedef struct { PppCamera *c; Shot *s; int slot, id; gboolean whole; } Copy;
+static void copy_run(gpointer p, gpointer data)
+{
+	(void) data; Copy *k = p; PppCamera *c = k->c; Shot *s = k->s; const Buf *b = &c->b[k->id]; s->f[k->slot] = k->whole ? take10(c->m, b->map, c->stride) : pack10(c->m, b->map, c->stride, b->gain, NULL);
+	if (!k->slot) { float over[4]; c->m->eng->black_sites(b->gain, over); first_look(c, s, k->whole ? over : NULL); }
+	g_mutex_lock(&c->lock); queue(c, k->id); c->nfrozen--; g_mutex_unlock(&c->lock); part_done(s); g_free(k);
+}
+/* under the lock; the buffer is not to be among those held */
+static void copy(PppCamera *c, Shot *s, int slot, int id, gboolean whole)
+{
+	static GThreadPool *pool; if (!pool) pool = g_thread_pool_new(copy_run, NULL, 1, FALSE, NULL);
+	Copy *k = g_new(Copy, 1); *k = (Copy) { c, s, slot, id, whole }; c->nfrozen++; g_atomic_int_inc(&s->parts); g_thread_pool_push(pool, k, NULL);
+}
 static gpointer run(gpointer p)
 {
 	PppCamera *c = p; int misses = 0; Gyro *gyro = NULL;
@@ -672,7 +687,7 @@ static gpointer run(gpointer p)
 		gint64 t = ppp_stamp(&b); double ms = c->last ? (t - c->last) / 1e3 : 0; if (c->last && t > c->last) c->fps += .1 * (1e6 / (t - c->last) - c->fps); c->last = t;
 		/* Frames that were waiting before the change do not count: with a photo being developed they pile up, and a night shot took old ones for new. */ if (c->settle && t > c->set_at && --c->settle == 0) { c->us = c->tus; c->gain = c->tgain; }
 		q->us = c->us; q->gain = c->gain; q->focus = c->fpos; q->steady = !c->settle && !c->fwait; q->seq = ++c->seq;
-		Shot *w = c->want;
+		Shot *w = c->want; gboolean taken = FALSE;
 		if (w && !w->n && (w->plan || !w->fixed) && c->settle && g_get_monotonic_time() - w->t0 < 1500000) c->wskip = c->tus < 10000 ? 3 : 1; /* the exposure is still being found: its frame is to be metered before it counts, three where a lamp flickers through it */
 		if (w) { if (c->settle || c->fwait || (!w->n && c->fstate == PPP_FOCUS_SEEKING && g_get_monotonic_time() - w->t0 < (c->sweep ? 2000000 : 900000))) w = NULL; else if (c->wskip) { c->wskip--; w = NULL; } else if (w->plan) { if (long_plan(c, w)) { gyro = c->gyro; c->gyro = NULL; } w = NULL; } }
 		g_mutex_unlock(&c->lock); if (gyro) { gyro_close(gyro); gyro = NULL; } /* screen rotation asks the same sensor */
@@ -685,7 +700,7 @@ static gpointer run(gpointer p)
 			w = NULL;
 		}
 		if (w && w->brief) {
-			w->f[w->n + w->nshort++] = pack10(c->m, q->map, c->stride, q->gain, NULL); w->sus = q->us; w->sgain = q->gain;
+			g_mutex_lock(&c->lock); copy(c, w, w->n + w->nshort++, b.index, FALSE); g_mutex_unlock(&c->lock); taken = TRUE; w->sus = q->us; w->sgain = q->gain;
 			if (w->nshort == w->shorts) {
 				const gboolean more = w->fixed; g_mutex_lock(&c->lock); w->brief = FALSE; c->hold = 6;
 				if (more) ppp_expose(c, 0, w->gain); else { c->want = w->next; ppp_expose(c, c->saved_us, c->saved_gain); }
@@ -699,8 +714,9 @@ static gpointer run(gpointer p)
 			if (w->deep) nudge(c); if (w->nbk == w->nblack + w->learn) { g_mutex_lock(&c->lock); c->want = w->next; ppp_expose(c, c->saved_us, c->saved_gain); g_mutex_unlock(&c->lock); part_done(w); }
 			w = NULL;
 		}
-		if (w) { /* tripod: copy while the next frame is being exposed */
-			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { w->f[w->n] = w->deep ? take10(c->m, q->map, c->stride) : pack10(c->m, q->map, c->stride, q->gain, NULL); if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } w->us = q->us; w->gain = q->gain; if (!w->n && !w->dark) { float over[4]; c->m->eng->black_sites(q->gain, over); first_look(c, w, w->deep ? over : NULL); } w->n++; if (w->deep) nudge(c);
+		if (w) {
+			w->us = q->us; w->gain = q->gain; /* before the copy, the draft reads them */
+			if (w->dark) { w->f[w->n] = g_malloc((size_t) c->m->eng->w * c->m->eng->h); pack(c->m, q->map, c->stride, w->f[w->n]); } else { g_mutex_lock(&c->lock); copy(c, w, w->n, b.index, w->deep); g_mutex_unlock(&c->lock); taken = TRUE; if (w->fixed) { if (!w->seen) w->seen = g_malloc(sizeof *w->seen * 32); patches(c->m, q->map, c->stride, q->gain, w->seen[w->n]); } } w->n++; if (w->deep) nudge(c);
 			if (w->dark && w->n == w->target / 2) { g_mutex_lock(&c->lock); ppp_expose(c, 60000, 6); g_mutex_unlock(&c->lock); }
 			if (w->n == w->target) { const gboolean more = w->fixed && (!w->dark || w->learn); g_mutex_lock(&c->lock); if (w->shorts) { brief(c, w, w->us, w->gain); g_mutex_unlock(&c->lock); goto show; } if (more) { ppp_expose(c, 0, w->dark ? DEEP_GAIN : w->gain); c->wskip = 2; /* the first may still have the light of the shot */ } else { c->want = w->next; if (w->fixed) ppp_expose(c, c->saved_us, c->saved_gain); } g_mutex_unlock(&c->lock); if (!more) part_done(w); }
 		}
@@ -709,21 +725,15 @@ static gpointer run(gpointer p)
 		 * comes first, it is quick, and every picture must be shown by its own brightness or lamp flicker shows. */
 		g_mutex_lock(&c->lock); meter(c, q); movement(c, q, ms);
 		g_mutex_lock(&c->vlock); c->view = (View) { TRUE, b.index, q->gain, q->mean, c->level, c->white, c->rg, c->bg, c->step, c->px, c->py, c->sx, c->sy }; g_mutex_unlock(&c->vlock); g_atomic_int_set(&c->shown, c->seq);
-		g_mutex_unlock(&c->lock); g_mutex_lock(&c->lock); cells_probe(c, q); focus(c, q);
+		g_mutex_unlock(&c->lock); g_mutex_lock(&c->lock); cells_probe(c, q); if (c->fwait || poll(&f, 1, 0) < 1) focus(c, q); /* the next picture is there already: catch up first, it says more about the focus. But always count down for the lens under way: a shot waits for that */
 		if (c->seq % (c->seq < 40 ? 8 : 24) == 1 && c->us > 200 && !c->hold) { /* not from frames without light */ float rg, bg; c->m->eng->scene(q->gain, c->tev); g_mutex_unlock(&c->lock); c->m->eng->estimate_light(q->map + (size_t) c->m->oy * c->stride + c->m->ox * 2, c->stride, PPP_LIVE, &rg, &bg); g_mutex_lock(&c->lock); float a = c->seq < 20 ? 1 : .25f; c->rg += a * (rg - c->rg); c->bg += a * (bg - c->bg); }
-		c->held[c->nheld++] = b.index;
+		if (!taken) c->held[c->nheld++] = b.index;
 		while (c->nheld > 2 && (c->nheld > HOLD || c->nheld + c->nfrozen > c->nb - 5)) { queue(c, c->held[0]); memmove(c->held, c->held + 1, --c->nheld * sizeof *c->held); }
 		g_mutex_unlock(&c->lock);
 	}
 	return NULL;
 }
 
-static gpointer copy_run(gpointer p)
-{
-	Copy *k = p; PppCamera *c = k->c; Shot *s = k->s;
-	for (int i = 0; i < s->n; i++) { s->f[i] = pack10(c->m, c->b[k->id[i]].map, c->stride, s->gain, NULL); if (!i) first_look(c, s, NULL); g_mutex_lock(&c->lock); queue(c, k->id[i]); c->nfrozen--; g_mutex_unlock(&c->lock); }
-	part_done(s); g_free(k); return NULL;
-}
 /* Astro: frames of up to 0.7 s for a minute, added up on a thread of their own as they come (astro.c). The lens stays where
  * it was: focus on something far before. */
 static gpointer astro_run(gpointer p)
@@ -748,7 +758,7 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 		if (k < 3 && g_atomic_int_add(&pending_mb, s->mb) + s->mb <= 1300) { l->next = s; g_mutex_unlock(&c->lock); return; }
 		s->error = g_strdup("Очередь снимков полна, подождите немного"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return;
 	}
-	if (c->video || c->failure || c->want || !c->nheld) { s->error = g_strdup(c->failure ? c->failure : "Камера ещё занята предыдущим снимком"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
+	if (c->video || c->failure || c->want || !c->seq) { s->error = g_strdup(c->failure ? c->failure : "Камера ещё занята предыдущим снимком"); g_mutex_unlock(&c->lock); g_idle_add(finished, s); return; }
 	/* In the dark an ordinary photo is taken the night way: a second or two of light instead of a quarter. Nothing else, no
 	 * filter and no network, came close on the yard at night. Not for zoom. With the front camera too. */
 	if (mode == PPP_MODE_PHOTO && s->zoom < 1.95 && c->tev > 150000) { mode = PPP_MODE_NIGHT; g_message("dark: taken as a night photo"); }
@@ -780,14 +790,14 @@ void ppp_camera_shoot(PppCamera *c, const char *path, int orient, PppMode mode, 
 	}
 	if (c->lfd >= 0 && stale && c->fstate == PPP_FOCUS_LOCKED) { c->fstate = PPP_FOCUS_SEEKING; c->fiter = c->looks = c->sweep = 0; } /* look again: half a second at most when there is nothing to see */
 	/* newest frames first, as long as exposure is the same and the lens was at rest */
-	Copy *k = g_new0(Copy, 1); k->c = c; k->s = s; const Buf *l = &c->b[c->held[c->nheld - 1]]; s->us = l->us; s->gain = l->gain; int keep = c->nfrozen ? 0 : c->nheld; /* the previous burst is still being copied: take the next frames */
+	int id[HOLD]; const Buf *l = &c->b[c->nheld ? c->held[c->nheld - 1] : 0]; s->us = l->us; s->gain = l->gain; int keep = c->nfrozen ? 0 : c->nheld; /* the previous burst is still being copied: take the next frames, as when it has taken all there were */
 	const int want = s->zoom >= 1.95 ? HOLD : BURST; /* super-resolution lives on samples */
-	while (keep > 0 && s->n < want) { int id = c->held[keep - 1]; const Buf *q = &c->b[id]; if (s->n && (q->us != l->us || q->gain != l->gain || ABS(q->focus - l->focus) > 2 || !q->steady)) break; k->id[s->n++] = id; keep--; }
+	while (keep > 0 && s->n < want) { const Buf *q = &c->b[c->held[keep - 1]]; if (s->n && (q->us != l->us || q->gain != l->gain || ABS(q->focus - l->focus) > 2 || !q->steady)) break; id[s->n++] = c->held[--keep]; }
 	if (s->n < BURST - 2 || c->fstate == PPP_FOCUS_SEEKING) { /* the scene has just changed: let focus and exposure settle, then take new frames */
-		s->n = 0; s->target = want; c->want = s; c->wskip = c->settle ? 3 : 0; g_mutex_unlock(&c->lock); g_free(k); return;
+		s->n = 0; s->target = want; c->want = s; c->wskip = c->settle ? 3 : 0; g_mutex_unlock(&c->lock); return;
 	}
-	if (s->shorts) { s->parts = 2; s->target = s->n; c->want = s; brief(c, s, s->us, s->gain); }
-	c->nheld = keep; c->nfrozen = s->n; g_mutex_unlock(&c->lock); g_thread_unref(g_thread_new("copy", copy_run, k));
+	if (s->shorts) { g_atomic_int_inc(&s->parts); s->target = s->n; c->want = s; brief(c, s, s->us, s->gain); }
+	c->nheld = keep; for (int i = 0; i < s->n; i++) copy(c, s, i, id[i], FALSE); g_mutex_unlock(&c->lock); part_done(s);
 }
 
 static void learn(PppCamera *c, gboolean defects, PppDone done, gpointer data)
@@ -864,13 +874,16 @@ static gboolean import(PppCamera *c, int i, GError **error)
 static void look_for(PppCamera *c, const float m[9])
 {
 	enum { N = 33 }; glBindTexture(GL_TEXTURE_3D, c->tone); float far = 0; for (int i = 0; i < 9; i++) far = MAX(far, fabsf(m[i] - c->lookm[i])); if (c->looked && far < .004f) return;
+	/* The tone curve by the top bits of the light, 256 steps a stop from 2^-12, and the screen's gamma by the root: with a logarithm and four powers an entry
+	 * the table took 30 to 150 ms on a warm phone, and the picture stood still whenever the light estimate moved. */
+	static float curve[4096]; static guint8 gamma[4097]; if (!gamma[4096]) { for (int i = 0; i < 4096; i++) { float L = (i >> 8) + log2f(1 + ((i & 255) + .5f) / 256) - 12, p = CLAMP((L + 12) * 10, 0, 159.99f); int n = p; p -= n; curve[i] = exp2f(CAL_TONE[n] + p * (CAL_TONE[n + 1] - CAL_TONE[n]) + .3f * (L + 1) - L); } for (int i = 0; i <= 4096; i++) gamma[i] = lrintf(255 * powf(i / 4096.f, 2 / 2.2f)); }
 	static guint8 t[N][N][N][3]; float in[N]; for (int i = 0; i < N; i++) { float x = i / (N - 1.f); in[i] = 8 * x * x * x * x; }
 	for (int b = 0; b < N; b++) for (int g = 0; g < N; g++) for (int q = 0; q < N; q++) {
 		float o[3]; for (int k = 0; k < 3; k++) o[k] = MAX(m[3 * k] * in[q] + m[3 * k + 1] * in[g] + m[3 * k + 2] * in[b], 0);
-		float l = .2126f * o[0] + .7152f * o[1] + .0722f * o[2] + 1e-4f, L = log2f(l), p = CLAMP((L + 12) * 10, 0, 159.99f); int n = p; p -= n; float f = exp2f(CAL_TONE[n] + p * (CAL_TONE[n + 1] - CAL_TONE[n]) + .3f * (L + 1)) / l; for (int k = 0; k < 3; k++) o[k] *= f;
+		union { float f; gint32 i; } l = { .2126f * o[0] + .7152f * o[1] + .0722f * o[2] + 1e-4f }; const float f = curve[CLAMP((l.i >> 15) - ((127 - 12) << 8), 0, 4095)]; for (int k = 0; k < 3; k++) o[k] *= f;
 		float x = MAX(o[0], MAX(o[1], o[2])); if (x > .8f) { float s = (.8f + .2f * (1 - expf((.8f - x) * 5))) / x, w = CLAMP((x - 1) * .6f, 0, 1); for (int k = 0; k < 3; k++) o[k] = o[k] * s * (1 - w) + w; }
 		float hi = MAX(o[0], MAX(o[1], o[2])), lo = MIN(o[0], MIN(o[1], o[2])), y = .2126f * o[0] + .7152f * o[1] + .0722f * o[2], s = (hi - lo) / (hi + 1e-3f), z = CLAMP(s * 5, 0, 1), v = 1.12f + .55f * (1 - s) * z * z * (3 - 2 * z); /* vibrance for the screen only: pale colours gain, vivid ones hardly */
-		for (int k = 0; k < 3; k++) t[b][g][q][k] = lrintf(255 * CLAMP(powf(MAX(y + v * (o[k] - y), 0), 1 / 2.2f), 0, 1));
+		for (int k = 0; k < 3; k++) t[b][g][q][k] = gamma[(int) (sqrtf(CLAMP(y + v * (o[k] - y), 0, 1)) * 4096 + .5f)];
 	}
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glTexImage3D(GL_TEXTURE_3D, 0, GL_RGB8, N, N, N, 0, GL_RGB, GL_UNSIGNED_BYTE, t); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 	for (int i = 0; i < 5; i++) glTexParameteri(GL_TEXTURE_3D, (GLenum[]) { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R }[i], i < 2 ? GL_LINEAR : GL_CLAMP_TO_EDGE);
