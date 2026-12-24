@@ -9,7 +9,7 @@ int main(int argc, char **argv)
 		for (int y = 0; y < FH * 3 / 2; y++) memcpy(m + (size_t) y * e->stride, b + (size_t) y * FW, FW);
 		struct v4l2_plane p = { .bytesused = e->size, .length = e->size }; struct v4l2_buffer q = { .index = 0, .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; const gint64 t = g_get_monotonic_time(); const int qp = e->qp; if (ioctl(e->fd, VIDIOC_QBUF, &q)) return 1;
 		struct pollfd w = { e->fd, POLLIN, 0 }; do { poll(&w, 1, 1000); p = (struct v4l2_plane) { 0 }; q = (struct v4l2_buffer) { .type = CAPTURE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; } while (ioctl(e->fd, VIDIOC_DQBUF, &q)); ms += (g_get_monotonic_time() - t) / 1e3;
-		const gboolean key = q.flags & V4L2_BUF_FLAG_KEYFRAME; fwrite(e->coded[q.index], 1, p.bytesused, o); all += p.bytesused; printf(key ? "[%d %dk] " : "%d ", key ? qp - FIRST : qp, p.bytesused >> 10); enc_rate(e, p.bytesused, key); enc_queue_coded(e, q.index);
+		const gboolean key = q.flags & V4L2_BUF_FLAG_KEYFRAME; fwrite(e->coded[q.index], 1, p.bytesused, o); all += p.bytesused; printf(key ? "[%d %dk] " : "%d ", key ? qp - FIRST : qp, p.bytesused >> 10); const gboolean bad = q.flags & V4L2_BUF_FLAG_ERROR; enc_rate(e, bad ? e->clen[q.index] : p.bytesused, key && !bad); enc_queue_coded(e, q.index);
 		do q = (struct v4l2_buffer) { .type = OUT, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &p }; while (ioctl(e->fd, VIDIOC_DQBUF, &q));
 	}
 	printf("\n%s: %d frames, %.2f Mbit/s, %.1f ms each\n", argv[2], n, all * 8 * 30 / n / 1e6, ms / n); fclose(o); enc_free(e); return 0;
