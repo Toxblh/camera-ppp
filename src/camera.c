@@ -342,7 +342,7 @@ static void black_found(const Shot *s, float o[4])
 /* The frames without light come last. How far the level had moved before is seen by the scene itself: same exposure, same light. */
 static void black_fix(Shot *s)
 {
-	if (!s->nbk || !s->seen || s->n < 1) return; float o[4], *d = g_new(float, PATCHES * 4), lo = 9, hi = -9, dim = 9, bright = 0; black_found(s, o); const size_t w = s->m->eng->w, h = s->m->eng->h;
+	if (!s->nbk || !s->seen || s->n < 1) return; float way[32], o[4], *d = g_new(float, PATCHES * 4), lo = 9, hi = -9, dim = 9, bright = 0; black_found(s, o); const size_t w = s->m->eng->w, h = s->m->eng->h;
 	for (int f = 0; f < s->n; f++) {
 		/* A lamp that grows dimmer changes all by a factor, black by a sum: the bright patches tell the one, the dark ones the other. */
 		float moved = 0, light = 1;
@@ -352,10 +352,24 @@ static void black_fix(Shot *s)
 			n = 0; for (int i = 0; i < PATCHES; i++) for (int k = 0; k < 4; k++) { float a = s->seen[f][i][k], b = s->seen[s->n - 1][i][k]; if (a > -1e5f && b > -1e5f && b < 60) d[n++] = a - light * b; }
 			moved = n < 200 ? 0 : CLAMP(middle(d, n), -4, 4);
 		}
-		dim = MIN(dim, light); bright = MAX(bright, light); lo = MIN(lo, moved); hi = MAX(hi, moved); guint16 *q = (guint16 *) s->f[f];
+		dim = MIN(dim, light); bright = MAX(bright, light); lo = MIN(lo, moved); hi = MAX(hi, moved); way[f] = moved; guint16 *q = (guint16 *) s->f[f];
 		for (size_t y = 0; y < h; y++, q += w) { const float u = (((y >> 1) * 5 + f * 3) & 7) / 8.f + .0625f; const int a = floorf(o[(y & 1) * 2] + moved + u), b = floorf(o[(y & 1) * 2 + 1] + moved + u); if (a || b) for (size_t x = 0; x < w; x += 2) { int e = q[x], g = q[x + 1]; q[x] = e < 1023 ? CLAMP(e - a, 0, 1022) : e; q[x + 1] = g < 1023 ? CLAMP(g - b, 0, 1022) : g; } }
 	}
-	g_free(d); g_message("black level: R %+.2f G %+.2f %+.2f B %+.2f against the table, moved %+.2f..%+.2f, light %.3f..%.3f", o[0], o[1], o[2], o[3], lo, hi, dim, bright);
+	/* That level itself may be off: after 80 ms at gain 4 the frames without light came out 3 steps below the photo's own black, and white
+	 * balance made a violet haze of the rest. Light is never as strong in red and blue as in green here: what the darkest places have
+	 * alike in all three is no light. */
+	float rest = 0, dark[3];
+	{
+		struct { float g, r, b; } t[PATCHES], x; int m = 0;
+		for (int i = 0; i < PATCHES; i++) { float a[4] = { 0 }; gboolean ok = TRUE; for (int f = 0; f < s->n; f++) for (int k = 0; k < 4; k++) { ok = ok && s->seen[f][i][k] > -1e5f; a[k] += (s->seen[f][i][k] - way[f] - o[k]) / s->n; } if (ok) { t[m].g = (a[1] + a[2]) / 2; t[m].r = a[0]; t[m++].b = a[3]; } }
+		const int few = MIN(32, m); for (int i = 0; i < few; i++) { int l = i; for (int k = i + 1; k < m; k++) if (t[k].g < t[l].g) l = k; x = t[i]; t[i] = t[l]; t[l] = x; }
+		if (few == 32) {
+			for (int k = 0; k < 3; k++) { for (int i = 0; i < few; i++) d[i] = k == 0 ? t[i].r : k == 1 ? t[i].g : t[i].b; dark[k] = middle(d, few); }
+			const float rg = CLAMP(s->rg, .3, .85), bg = CLAMP(s->bg, .3, .85); rest = CLAMP(MIN((dark[0] - rg * dark[1]) / (1 - rg), (dark[2] - bg * dark[1]) / (1 - bg)), 0, 5);
+		}
+	}
+	if (rest > .2f) for (int f = 0; f < s->n; f++) { guint16 *q = (guint16 *) s->f[f]; for (size_t y = 0; y < h; y++, q += w) { const int a = floorf(rest + (((y >> 1) * 5 + f * 3 + 4) & 7) / 8.f + .0625f); if (a) for (size_t x = 0; x < w; x++) if (q[x] < 1023) q[x] = MAX(q[x] - a, 0); } }
+	g_free(d); g_message("black level: what the darkest places have in all colours %.2f", rest); g_message("black level: R %+.2f G %+.2f %+.2f B %+.2f against the table, moved %+.2f..%+.2f, light %.3f..%.3f", o[0], o[1], o[2], o[3], lo, hi, dim, bright);
 }
 /* The front sensor has a pattern of its own: every pixel is a little off, always the same way, 1.9 steps at full gain. That is as much
  * as the noise left after merging twenty frames, and no merging removes it from a still picture. Frames without light show the
